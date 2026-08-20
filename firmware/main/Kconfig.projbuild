@@ -1,0 +1,17 @@
+menu "OtakuLink Bridge"
+
+config OTAKULINK_TEST_WIFI_ENABLED
+    bool "Enable local test Wi-Fi credentials"
+    default n
+
+config OTAKULINK_TEST_WIFI_SSID
+    string "Local test Wi-Fi SSID"
+    depends on OTAKULINK_TEST_WIFI_ENABLED
+    default ""
+
+config OTAKULINK_TEST_WIFI_PASSWORD
+    string "Local test Wi-Fi password"
+    depends on OTAKULINK_TEST_WIFI_ENABLED
+    default ""
+
+endmenu

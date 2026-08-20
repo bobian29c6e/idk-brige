@@ -1,0 +1,65 @@
+import XCTest
+@testable import AIClockBridge
+
+final class StatusServiceTests: XCTestCase {
+    func testCodexDailyTokensUsesTimestampDeltaAcrossMidnight() {
+        func tokenLine(_ timestamp: String, _ total: Int) -> Substring {
+            Substring("""
+            {"timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":\(total)}}}}
+            """)
+        }
+        let lines = [
+            tokenLine("2026-08-19T15:59:00.000Z", 1_000),
+            tokenLine("2026-08-19T16:01:00.000Z", 1_200),
+            tokenLine("2026-08-20T07:00:00.000Z", 1_260),
+        ]
+        let start = ISO8601DateFormatter().date(from: "2026-08-19T16:00:00Z")!.timeIntervalSince1970
+
+        XCTAssertEqual(StatusService.codexTokenDelta(lines: lines, since: start), 260)
+    }
+
+    func testSnapshotJsonKeepsWeeklyQuotaSeparateFromPrimary() throws {
+        let snapshot = Snapshot(
+            claude: ClaudeStatus(status: "working", tokensToday: 10, fiveHourPct: 91, fiveHourResetMin: 12,
+                                 sevenDayPct: 42, sevenDayResetMin: 345, needsInput: false),
+            codex: CodexStatus(status: "idle", tokensToday: 20, primaryPct: 88, primaryResetMin: 9,
+                               weeklyPct: 33, weeklyResetMin: 456, needsInput: false),
+            ts: 1)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.jsonData()) as? [String: Any])
+        let claude = try XCTUnwrap(obj["claude"] as? [String: Any])
+        let codex = try XCTUnwrap(obj["codex"] as? [String: Any])
+
+        XCTAssertEqual(claude["five_hour_pct"] as? Double, 91)
+        XCTAssertEqual(claude["seven_day_pct"] as? Double, 42)
+        XCTAssertEqual(claude["seven_day_reset_min"] as? Int, 345)
+        XCTAssertEqual(codex["primary_pct"] as? Double, 88)
+        XCTAssertEqual(codex["weekly_pct"] as? Double, 33)
+        XCTAssertEqual(codex["weekly_reset_min"] as? Int, 456)
+    }
+
+    func testSnapshotReturnsImmediatelyWhileSlowLogRefreshRuns() {
+        let refreshStarted = expectation(description: "refresh started")
+        let releaseRefresh = DispatchSemaphore(value: 0)
+        let service = StatusService(baseStatusLoader: {
+            refreshStarted.fulfill()
+            _ = releaseRefresh.wait(timeout: .now() + 2)
+            return (ClaudeStatus(status: "idle"), CodexStatus(status: "working"))
+        })
+        let started = Date()
+
+        let initial = service.snapshot()
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.1)
+        XCTAssertEqual(initial.codex.status, "offline")
+        wait(for: [refreshStarted], timeout: 1)
+        releaseRefresh.signal()
+
+        let deadline = Date().addingTimeInterval(1)
+        var refreshed = service.snapshot()
+        while refreshed.codex.status != "working", Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+            refreshed = service.snapshot()
+        }
+        XCTAssertEqual(refreshed.codex.status, "working")
+    }
+}

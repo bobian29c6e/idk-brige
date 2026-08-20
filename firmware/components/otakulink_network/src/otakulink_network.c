@@ -1,0 +1,389 @@
+#include "otakulink_network.h"
+
+#include "otakulink_core.h"
+#include "otakulink_display.h"
+
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
+#include "nvs.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define WIFI_NAMESPACE "wifi"
+#define SETUP_SSID "AI-Clock-Setup"
+#define SETUP_IP "192.168.4.1"
+
+static const char *TAG = "OTAKULINK_WIFI";
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static otakulink_network_info_t s_info;
+static unsigned s_disconnect_count;
+static bool s_reconfigure_pending;
+static char s_pending_ssid[33];
+static char s_pending_password[64];
+static uint8_t s_dns_query[512];
+static uint8_t s_dns_reply[528];
+
+static void captive_dns_task(void *argument)
+{
+    (void)argument;
+    int socket_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socket_fd < 0) {
+        ESP_LOGE(TAG, "创建配网 DNS socket 失败 errno=%d", errno);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_port = htons(53),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (bind(socket_fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        ESP_LOGE(TAG, "绑定配网 DNS 端口失败 errno=%d", errno);
+        close(socket_fd);
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "配网 DNS 已启动，所有域名指向 %s", SETUP_IP);
+
+    const uint8_t setup_ip[] = {192, 168, 4, 1};
+    while (true) {
+        struct sockaddr_storage source;
+        socklen_t source_size = sizeof(source);
+        int received = recvfrom(socket_fd, s_dns_query, sizeof(s_dns_query), 0,
+                                (struct sockaddr *)&source, &source_size);
+        if (received <= 0 || !otakulink_network_is_provisioning()) {
+            continue;
+        }
+        size_t reply_size = otakulink_dns_build_a_reply(
+            s_dns_query, (size_t)received, s_dns_reply, sizeof(s_dns_reply), setup_ip);
+        if (reply_size > 0) {
+            sendto(socket_fd, s_dns_reply, reply_size, 0,
+                   (struct sockaddr *)&source, source_size);
+        }
+    }
+}
+
+static esp_err_t save_credentials(const char *ssid, const char *password)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(WIFI_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_str(handle, "ssid", ssid);
+    if (err == ESP_OK) {
+        err = nvs_set_str(handle, "password", password);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, "force_setup", 0);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static bool load_credentials(char *ssid, size_t ssid_size,
+                             char *password, size_t password_size,
+                             bool *force_setup)
+{
+    *force_setup = false;
+    nvs_handle_t handle;
+    if (nvs_open(WIFI_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    uint8_t force = 0;
+    nvs_get_u8(handle, "force_setup", &force);
+    *force_setup = force != 0;
+    size_t saved_ssid_size = ssid_size;
+    size_t saved_password_size = password_size;
+    bool found = nvs_get_str(handle, "ssid", ssid, &saved_ssid_size) == ESP_OK &&
+                 nvs_get_str(handle, "password", password, &saved_password_size) == ESP_OK;
+    nvs_close(handle);
+    return found && otakulink_wifi_credentials_valid(ssid, password);
+}
+
+static esp_err_t configure_setup_ap(bool keep_station)
+{
+    wifi_config_t config = {0};
+    strlcpy((char *)config.ap.ssid, SETUP_SSID, sizeof(config.ap.ssid));
+    config.ap.ssid_len = strlen(SETUP_SSID);
+    config.ap.channel = 1;
+    config.ap.max_connection = 4;
+    config.ap.authmode = WIFI_AUTH_OPEN;
+
+    esp_err_t err = esp_wifi_set_mode(keep_station ? WIFI_MODE_APSTA : WIFI_MODE_AP);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_wifi_set_config(WIFI_IF_AP, &config);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    taskENTER_CRITICAL(&s_lock);
+    s_info.provisioning = true;
+    if (!s_info.connected) {
+        strlcpy(s_info.ip, SETUP_IP, sizeof(s_info.ip));
+    }
+    taskEXIT_CRITICAL(&s_lock);
+    ESP_LOGW(TAG, "已进入配网模式 SSID=%s 地址=http://%s/", SETUP_SSID, SETUP_IP);
+    otakulink_display_show_boot(SETUP_SSID, "Open http://192.168.4.1");
+    return ESP_OK;
+}
+
+static esp_err_t configure_station(const char *ssid, const char *password, bool keep_ap)
+{
+    wifi_config_t config = {0};
+    strlcpy((char *)config.sta.ssid, ssid, sizeof(config.sta.ssid));
+    strlcpy((char *)config.sta.password, password, sizeof(config.sta.password));
+    config.sta.threshold.authmode = password[0] == '\0' ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    config.sta.pmf_cfg.capable = true;
+    config.sta.pmf_cfg.required = false;
+
+    esp_err_t err = esp_wifi_set_mode(keep_ap ? WIFI_MODE_APSTA : WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_wifi_set_config(WIFI_IF_STA, &config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    taskENTER_CRITICAL(&s_lock);
+    strlcpy(s_info.ssid, ssid, sizeof(s_info.ssid));
+    s_info.connected = false;
+    s_info.rssi = 0;
+    taskEXIT_CRITICAL(&s_lock);
+    return err;
+}
+
+static void network_event(void *argument,
+                          esp_event_base_t event_base,
+                          int32_t event_id,
+                          void *event_data)
+{
+    (void)argument;
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        ESP_LOGI(TAG, "STA 已启动，正在连接 SSID=%s", s_info.ssid);
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
+            ESP_LOGW(TAG, "启动连接失败: %s", esp_err_to_name(err));
+        }
+        return;
+    }
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *event = event_data;
+        taskENTER_CRITICAL(&s_lock);
+        s_info.connected = false;
+        s_info.rssi = 0;
+        bool provisioning = s_info.provisioning;
+        if (!provisioning) {
+            s_info.ip[0] = '\0';
+        }
+        taskEXIT_CRITICAL(&s_lock);
+        ++s_disconnect_count;
+        ESP_LOGW(TAG, "Wi-Fi 已断开，原因=%u，连续失败=%u/%u",
+                 event != NULL ? event->reason : 0, s_disconnect_count,
+                 OTAKULINK_WIFI_RETRY_LIMIT);
+        if (!provisioning && otakulink_wifi_should_provision(s_disconnect_count)) {
+            esp_err_t err = configure_setup_ap(true);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "启动恢复配网失败: %s", esp_err_to_name(err));
+            }
+        } else if (!provisioning) {
+            otakulink_display_show_boot("Wi-Fi disconnected", "Retrying connection...");
+        }
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
+            ESP_LOGW(TAG, "重连请求失败: %s", esp_err_to_name(err));
+        }
+        return;
+    }
+
+    if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *event = event_data;
+        wifi_ap_record_t access_point = {0};
+        esp_wifi_sta_get_ap_info(&access_point);
+        char ip[16];
+        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&event->ip_info.ip));
+
+        taskENTER_CRITICAL(&s_lock);
+        s_info.connected = true;
+        s_info.provisioning = false;
+        strlcpy(s_info.ip, ip, sizeof(s_info.ip));
+        s_info.rssi = access_point.rssi;
+        taskEXIT_CRITICAL(&s_lock);
+        s_disconnect_count = 0;
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+        if (ps_err != ESP_OK) {
+            ESP_LOGW(TAG, "关闭 Wi-Fi 省电失败: %s", esp_err_to_name(ps_err));
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi 省电已关闭，使用低延迟局域网模式");
+        }
+
+        ESP_LOGI(TAG, "Wi-Fi 已连接 SSID=%s RSSI=%d IP=%s", s_info.ssid, access_point.rssi, ip);
+        ESP_LOGI(TAG, "设备管理地址: http://%s/  API: http://%s/api/info", ip, ip);
+        otakulink_display_set_network(s_info.ssid, ip, access_point.rssi);
+        esp_err_t display_err = otakulink_display_start_scene();
+        if (display_err != ESP_OK) {
+            ESP_LOGE(TAG, "启动桌宠场景失败: %s", esp_err_to_name(display_err));
+        }
+    }
+}
+
+esp_err_t otakulink_network_start(void)
+{
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+    esp_netif_create_default_wifi_ap();
+
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&init));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, network_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, network_event, NULL));
+
+    char ssid[33] = {0};
+    char password[64] = {0};
+    bool force_setup = false;
+    bool has_saved = load_credentials(ssid, sizeof(ssid), password, sizeof(password), &force_setup);
+    esp_err_t err;
+    if (force_setup) {
+        err = configure_setup_ap(false);
+    } else if (has_saved) {
+        ESP_LOGI(TAG, "使用 NVS 中保存的 Wi-Fi SSID=%s", ssid);
+        err = configure_station(ssid, password, false);
+#if CONFIG_OTAKULINK_TEST_WIFI_ENABLED
+    } else if (CONFIG_OTAKULINK_TEST_WIFI_SSID[0] != '\0') {
+        ESP_LOGW(TAG, "使用仅限开发环境的本地测试 Wi-Fi SSID=%s",
+                 CONFIG_OTAKULINK_TEST_WIFI_SSID);
+        err = configure_station(CONFIG_OTAKULINK_TEST_WIFI_SSID,
+                                CONFIG_OTAKULINK_TEST_WIFI_PASSWORD, false);
+#endif
+    } else {
+        err = configure_setup_ap(false);
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (xTaskCreate(captive_dns_task, "captive_dns", 4096, NULL, 4, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+void otakulink_network_get_info(otakulink_network_info_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_lock);
+    *out = s_info;
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+bool otakulink_network_is_provisioning(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    bool provisioning = s_info.provisioning;
+    taskEXIT_CRITICAL(&s_lock);
+    return provisioning;
+}
+
+static void reconfigure_task(void *argument)
+{
+    (void)argument;
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    char ssid[sizeof(s_pending_ssid)];
+    char password[sizeof(s_pending_password)];
+    taskENTER_CRITICAL(&s_lock);
+    strlcpy(ssid, s_pending_ssid, sizeof(ssid));
+    strlcpy(password, s_pending_password, sizeof(password));
+    taskEXIT_CRITICAL(&s_lock);
+
+    esp_err_t err = configure_setup_ap(true);
+    if (err == ESP_OK) {
+        err = configure_station(ssid, password, true);
+    }
+    if (err == ESP_OK) {
+        wifi_ap_record_t current = {0};
+        err = esp_wifi_sta_get_ap_info(&current) == ESP_OK
+                  ? esp_wifi_disconnect()
+                  : esp_wifi_connect();
+        if (err == ESP_ERR_WIFI_CONN) {
+            err = ESP_OK;
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "应用新 Wi-Fi 配置失败: %s", esp_err_to_name(err));
+    }
+
+    taskENTER_CRITICAL(&s_lock);
+    s_reconfigure_pending = false;
+    taskEXIT_CRITICAL(&s_lock);
+    vTaskDelete(NULL);
+}
+
+esp_err_t otakulink_network_set_credentials(const char *ssid, const char *password)
+{
+    if (!otakulink_wifi_credentials_valid(ssid, password)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = save_credentials(ssid, password);
+    if (err != ESP_OK) {
+        return err;
+    }
+    s_disconnect_count = 0;
+    taskENTER_CRITICAL(&s_lock);
+    if (s_reconfigure_pending) {
+        taskEXIT_CRITICAL(&s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    strlcpy(s_pending_ssid, ssid, sizeof(s_pending_ssid));
+    strlcpy(s_pending_password, password, sizeof(s_pending_password));
+    s_reconfigure_pending = true;
+    taskEXIT_CRITICAL(&s_lock);
+
+    if (xTaskCreate(reconfigure_task, "wifi_reconfigure", 3072, NULL, 6, NULL) != pdPASS) {
+        taskENTER_CRITICAL(&s_lock);
+        s_reconfigure_pending = false;
+        taskEXIT_CRITICAL(&s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "已保存新 Wi-Fi，即将连接 SSID=%s", ssid);
+    otakulink_display_show_boot("Connecting Wi-Fi", ssid);
+    return ESP_OK;
+}
+
+esp_err_t otakulink_network_reset_credentials(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(WIFI_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    nvs_erase_key(handle, "ssid");
+    nvs_erase_key(handle, "password");
+    err = nvs_set_u8(handle, "force_setup", 1);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}

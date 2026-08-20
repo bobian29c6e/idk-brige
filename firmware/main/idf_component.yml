@@ -1,0 +1,4 @@
+dependencies:
+  lvgl/lvgl: "8.3.11"
+  joltwallet/littlefs: "1.22.3"
+  espressif/esp_jpeg: ">=1.0.2,<2.0.0"

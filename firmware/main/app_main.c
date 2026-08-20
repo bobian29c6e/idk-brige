@@ -1,0 +1,34 @@
+#include "http_api.h"
+#include "otakulink_bridge.h"
+#include "otakulink_display.h"
+#include "otakulink_network.h"
+#include "otakulink_sprite.h"
+#include "otakulink_state.h"
+
+#include "esp_log.h"
+#include "nvs_flash.h"
+
+static const char *TAG = "OTAKULINK_APP";
+
+void app_main(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+    ESP_ERROR_CHECK(otakulink_state_init());
+    ESP_ERROR_CHECK(otakulink_sprite_init());
+
+    ESP_LOGI(TAG, "OtakuLink Bridge 固件启动");
+    ESP_ERROR_CHECK(otakulink_display_init());
+    static otakulink_state_snapshot_t state;
+    otakulink_state_get(&state);
+    ESP_ERROR_CHECK(otakulink_display_set_brightness(state.brightness));
+    otakulink_display_show_boot("正在连接 Wi-Fi", "等待获取 IP");
+
+    ESP_ERROR_CHECK(otakulink_network_start());
+    ESP_ERROR_CHECK(otakulink_http_start());
+    ESP_ERROR_CHECK(otakulink_bridge_start());
+}

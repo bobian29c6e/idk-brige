@@ -1,0 +1,5 @@
+# Copy this file to sdkconfig.local for first-stage hardware testing.
+# sdkconfig.local is ignored by Git and must not be committed.
+CONFIG_OTAKULINK_TEST_WIFI_ENABLED=y
+CONFIG_OTAKULINK_TEST_WIFI_SSID="your-ssid"
+CONFIG_OTAKULINK_TEST_WIFI_PASSWORD="your-password"

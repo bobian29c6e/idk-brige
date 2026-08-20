@@ -1,0 +1,21 @@
+.DS_Store
+.superpowers/
+
+# ESP-IDF generated files
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# Local-only Wi-Fi credentials
+firmware/sdkconfig.local
+
+# Desktop build output and local settings
+mac-app/.build/
+mac-app/build/
+windows-app/**/bin/
+windows-app/**/obj/
+*.user
+
+# Host-test binaries
+firmware/tests/host/test_core
