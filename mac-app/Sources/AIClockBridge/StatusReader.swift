@@ -291,6 +291,25 @@ final class StatusService {
 
     // MARK: - Codex
 
+    static func codexLifecycleStatus(lines: [Substring]) -> String? {
+        var status: String?
+        for line in lines {
+            guard line.contains("\"task_") || line.contains("\"turn_aborted\"") else { continue }
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let payload = obj["payload"] as? [String: Any],
+                  let event = payload["type"] as? String else { continue }
+            switch event {
+            case "task_started":
+                status = "working"
+            case "task_complete", "turn_aborted":
+                status = "idle"
+            default:
+                break
+            }
+        }
+        return status
+    }
+
     static func codexTokenDelta(lines: [Substring], since dayStart: TimeInterval) -> Int {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -320,7 +339,7 @@ final class StatusService {
         let now = Date().timeIntervalSince1970
         let todayStart = todayStartEpoch()
         var lastMtime: TimeInterval = 0
-        var activeFiles: [URL] = []
+        var activeFiles: [(url: URL, mtime: TimeInterval)] = []
         let fm = FileManager.default
         let root = URL(fileURLWithPath: codexDir)
 
@@ -331,7 +350,7 @@ final class StatusService {
                 if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate?.timeIntervalSince1970 {
                     if mtime > lastMtime { lastMtime = mtime }
-                    if mtime >= todayStart { activeFiles.append(url) }
+                    if mtime >= todayStart { activeFiles.append((url, mtime)) }
                 }
             }
         }
@@ -339,9 +358,16 @@ final class StatusService {
         var tokensToday = 0
         var latestRateLimits: [String: Any]? = nil
         var latestRateLimitsTs: Double = 0
+        var latestLifecycleStatus: String?
+        var latestLifecycleMtime: TimeInterval = 0
 
-        for url in activeFiles {
+        for (url, mtime) in activeFiles {
             guard let lines = readLines(url) else { continue }
+            if mtime >= latestLifecycleMtime,
+               let status = Self.codexLifecycleStatus(lines: lines) {
+                latestLifecycleMtime = mtime
+                latestLifecycleStatus = status
+            }
             tokensToday += Self.codexTokenDelta(lines: lines, since: todayStart)
             for line in lines where line.contains("\"token_count\"") {
                 guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
@@ -356,7 +382,11 @@ final class StatusService {
 
         var s = CodexStatus()
         s.tokensToday = tokensToday
-        s.status = statusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9)
+        if latestLifecycleMtime == lastMtime, let latestLifecycleStatus {
+            s.status = latestLifecycleStatus
+        } else {
+            s.status = statusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9)
+        }
         if let rl = latestRateLimits {
             // Same window-length classification as UsageFetcher.fetchCodex:
             // since Codex dropped the 5h limit (2026-07) its session logs put

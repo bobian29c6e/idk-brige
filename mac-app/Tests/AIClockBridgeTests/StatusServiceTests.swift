@@ -2,6 +2,24 @@ import XCTest
 @testable import AIClockBridge
 
 final class StatusServiceTests: XCTestCase {
+    func testCodexLifecycleCompletionBeatsTrailingLogWrites() {
+        func line(_ type: String) -> Substring {
+            Substring("""
+            {"timestamp":"2026-08-20T08:43:28.000Z","type":"event_msg","payload":{"type":"\(type)"}}
+            """)
+        }
+        let tokenLine = Substring("""
+        {"timestamp":"2026-08-20T08:43:29.000Z","type":"event_msg","payload":{"type":"token_count"}}
+        """)
+
+        XCTAssertEqual(StatusService.codexLifecycleStatus(lines: [
+            line("task_started"), line("task_complete"), tokenLine,
+        ]), "idle")
+        XCTAssertEqual(StatusService.codexLifecycleStatus(lines: [
+            line("task_started"), line("task_complete"), line("task_started"),
+        ]), "working")
+    }
+
     func testCodexDailyTokensUsesTimestampDeltaAcrossMidnight() {
         func tokenLine(_ timestamp: String, _ total: Int) -> Substring {
             Substring("""
