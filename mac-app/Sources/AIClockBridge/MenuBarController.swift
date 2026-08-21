@@ -5,6 +5,23 @@ import AppKit
 // screen (MirrorPopover); right click opens the control menu with usage
 // meters and device remote control. No quota text lives in the bar itself.
 final class MenuBarController: NSObject, NSMenuDelegate {
+    private enum Command: String {
+        case autoPair = "自动查找并配对设备"
+        case setDeviceAddress = "设置设备地址…"
+        case pointBridgeHere = "把本机设为设备桥接"
+        case showBridgeAddress = "桥接服务地址"
+        case quit = "退出"
+    }
+
+    private static let visibleCommands: [Command] = [
+        .autoPair,
+        .setDeviceAddress,
+        .pointBridgeHere,
+        .showBridgeAddress,
+        .quit,
+    ]
+    static var visibleCommandTitles: [String] { visibleCommands.map(\.rawValue) }
+
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let service: StatusService
     private let usage: UsageFetcher
@@ -15,7 +32,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let claudeUsageItem = NSMenuItem(title: "Claude …", action: nil, keyEquivalent: "")
     private let codexUsageItem = NSMenuItem(title: "Codex …", action: nil, keyEquivalent: "")
     private let deviceInfoItem = NSMenuItem(title: "设备：未设置", action: nil, keyEquivalent: "")
-    private var modeItems: [String: NSMenuItem] = [:]
 
     init(service: StatusService, usage: UsageFetcher, netMonitor: NetSpeedMonitor,
          nowPlaying: NowPlayingMonitor, port: UInt16) {
@@ -74,44 +90,24 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         deviceInfoItem.isEnabled = false
         menu.addItem(deviceInfoItem)
 
-        menu.addItem(makeItem("自动查找并配对设备", #selector(autoPairAction)))
-        menu.addItem(makeItem("设置设备地址…", #selector(setDeviceAddress)))
-        menu.addItem(makeItem("打开设备网页", #selector(openDevicePage)))
-
-        let displayMenu = NSMenu()
-        for (title, mode) in [("Claude", "claude"), ("Codex", "codex"),
-                              ("Claude + Codex", "dual"), ("网速曲线", "net"),
-                              ("音乐播放", "music")] {
-            let item = NSMenuItem(title: title, action: #selector(setDisplayMode(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = mode
-            modeItems[mode] = item
-            displayMenu.addItem(item)
+        for command in Self.visibleCommands {
+            switch command {
+            case .autoPair:
+                menu.addItem(makeItem(command.rawValue, #selector(autoPairAction)))
+            case .setDeviceAddress:
+                menu.addItem(makeItem(command.rawValue, #selector(setDeviceAddress)))
+            case .pointBridgeHere:
+                menu.addItem(makeItem(command.rawValue, #selector(pointBridgeHere)))
+            case .showBridgeAddress:
+                menu.addItem(.separator())
+                menu.addItem(makeItem(command.rawValue, #selector(showAddress)))
+            case .quit:
+                menu.addItem(.separator())
+                menu.addItem(NSMenuItem(title: command.rawValue,
+                                        action: #selector(NSApplication.terminate(_:)),
+                                        keyEquivalent: "q"))
+            }
         }
-        let displayItem = NSMenuItem(title: "屏幕显示", action: nil, keyEquivalent: "")
-        displayItem.submenu = displayMenu
-        menu.addItem(displayItem)
-        // (屏幕亮度在左键弹出的镜像页底部，做成滑条了)
-
-        menu.addItem(makeItem("更换 Claude 桌宠动画…（petdex）", #selector(openPetPicker)))
-
-        let resetMenu = NSMenu()
-        for (title, slot) in [("Claude 恢复默认", "claude"), ("Codex 恢复默认", "codex")] {
-            let item = NSMenuItem(title: title, action: #selector(resetSprite(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = slot
-            resetMenu.addItem(item)
-        }
-        let resetItem = NSMenuItem(title: "恢复默认动画", action: nil, keyEquivalent: "")
-        resetItem.submenu = resetMenu
-        menu.addItem(resetItem)
-
-        menu.addItem(makeItem("把本机设为设备桥接", #selector(pointBridgeHere)))
-        menu.addItem(.separator())
-        menu.addItem(makeItem("刷新", #selector(refreshAction), key: "r"))
-        menu.addItem(makeItem("桥接服务地址", #selector(showAddress)))
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
     private func makeItem(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
@@ -151,7 +147,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let host = DeviceClient.host
         guard !host.isEmpty else {
             deviceInfoItem.title = "设备：未设置地址"
-            modeItems.values.forEach { $0.state = .off }
             return
         }
         deviceInfoItem.title = "设备：\(host)（连接中…）"
@@ -167,10 +162,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                     : info.mode == "claude" ? "Claude" : "Codex"
                 self.deviceInfoItem.title =
                     "设备：\(info.ip) · 正在显示 \(showing) · \(sprites.joined(separator: " "))"
-                for (mode, item) in self.modeItems { item.state = mode == info.mode ? .on : .off }
             case .failure:
                 self.deviceInfoItem.title = "设备：\(host)（无法连接）"
-                self.modeItems.values.forEach { $0.state = .off }
                 // self-heal: the device may have moved to a new DHCP address;
                 // if it recently polled us from a different IP, adopt that.
                 let seen = DeviceClient.lastSeenIP
@@ -209,12 +202,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     // MARK: - actions
 
-    @objc private func refreshAction() {
-        usage.refresh()
-        refreshUsageLines()
-        refreshDeviceSection()
-    }
-
     @objc private func setDeviceAddress() {
         let alert = NSAlert()
         alert.messageText = "设备地址"
@@ -229,41 +216,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if alert.runModal() == .alertFirstButtonReturn {
             DeviceClient.host = input.stringValue.trimmingCharacters(in: .whitespaces)
             refreshDeviceSection()
-        }
-    }
-
-    @objc private func openDevicePage() {
-        guard let url = DeviceClient.baseURL else {
-            setDeviceAddress()
-            return
-        }
-        NSWorkspace.shared.open(url)
-    }
-
-    @objc private func setDisplayMode(_ sender: NSMenuItem) {
-        guard let mode = sender.representedObject as? String else { return }
-        DeviceClient.setDisplayMode(mode) { [weak self] error in
-            if let error = error {
-                Self.toast("切换失败", error.localizedDescription)
-            } else {
-                self?.refreshDeviceSection()
-            }
-        }
-    }
-
-    @objc private func openPetPicker() {
-        if DeviceClient.host.isEmpty { setDeviceAddress() }
-        PetPickerWindowController.shared.show()
-    }
-
-    @objc private func resetSprite(_ sender: NSMenuItem) {
-        guard let slot = sender.representedObject as? String else { return }
-        DeviceClient.resetSprite(slot: slot) { [weak self] error in
-            if let error = error {
-                Self.toast("恢复失败", error.localizedDescription)
-            } else {
-                self?.refreshDeviceSection()
-            }
         }
     }
 

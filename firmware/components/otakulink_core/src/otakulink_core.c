@@ -153,6 +153,38 @@ bool otakulink_music_prefetch_enabled(bool connected, otakulink_display_mode_t m
     return connected && bridge != NULL && bridge[0] != '\0';
 }
 
+bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,
+                            const otakulink_rect_t *area,
+                            int16_t width, int16_t height)
+{
+    if (dirty == NULL || has_dirty == NULL || area == NULL || width <= 0 || height <= 0) {
+        return false;
+    }
+
+    otakulink_rect_t clipped = {
+        .x1 = area->x1 < 0 ? 0 : area->x1,
+        .y1 = area->y1 < 0 ? 0 : area->y1,
+        .x2 = area->x2 >= width ? width - 1 : area->x2,
+        .y2 = area->y2 >= height ? height - 1 : area->y2,
+    };
+    if (clipped.x1 > clipped.x2 || clipped.y1 > clipped.y2 ||
+        clipped.x1 >= width || clipped.y1 >= height || clipped.x2 < 0 || clipped.y2 < 0) {
+        return false;
+    }
+
+    if (!*has_dirty) {
+        *dirty = clipped;
+        *has_dirty = true;
+        return true;
+    }
+
+    if (clipped.x1 < dirty->x1) dirty->x1 = clipped.x1;
+    if (clipped.y1 < dirty->y1) dirty->y1 = clipped.y1;
+    if (clipped.x2 > dirty->x2) dirty->x2 = clipped.x2;
+    if (clipped.y2 > dirty->y2) dirty->y2 = clipped.y2;
+    return true;
+}
+
 bool otakulink_rgb565_rle_decode(const uint8_t *encoded, size_t encoded_size,
                                  uint8_t *output, size_t output_size)
 {

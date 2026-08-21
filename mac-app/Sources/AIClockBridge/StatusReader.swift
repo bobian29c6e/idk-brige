@@ -41,10 +41,12 @@ struct Snapshot {
 /// HTTP polls and the menu-bar timer don't each re-scan the whole tree.
 final class StatusService {
     typealias BaseStatusLoader = () -> (ClaudeStatus, CodexStatus)
+    typealias CodexLifecycleLoader = () -> String?
 
     private let claudeDir = ("~/.claude/projects" as NSString).expandingTildeInPath
     private let codexDir = ("~/.codex/sessions" as NSString).expandingTildeInPath
     private let baseStatusLoader: BaseStatusLoader?
+    private let codexLifecycleLoader: CodexLifecycleLoader?
 
     /// Real OAuth quota (5h/weekly windows) merged into snapshots when set;
     /// log-derived values remain the fallback for offline use.
@@ -144,12 +146,17 @@ final class StatusService {
     private let workingThreshold: TimeInterval = 20        // log touched within this -> "working"
     private let idleThreshold: TimeInterval = 30 * 60      // within this -> "idle", else "offline"
     private let cacheTTL: TimeInterval = 5
+    private let codexLifecycleCacheTTL: TimeInterval = 0.25
 
     private let lock = NSLock()
     private let refreshQueue = DispatchQueue(label: "aiclock.status.refresh", qos: .utility)
+    private let lifecycleRefreshQueue = DispatchQueue(label: "aiclock.status.codex-lifecycle", qos: .userInitiated)
     private var cached: Snapshot?
     private var cachedAt: TimeInterval = 0
     private var refreshInFlight = false
+    private var liveCodexStatus: String?
+    private var codexLifecycleCheckedAt: TimeInterval = 0
+    private var codexLifecycleRefreshInFlight = false
 
     private let isoFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -162,8 +169,10 @@ final class StatusService {
         return f
     }()
 
-    init(baseStatusLoader: BaseStatusLoader? = nil) {
+    init(baseStatusLoader: BaseStatusLoader? = nil,
+         codexLifecycleLoader: CodexLifecycleLoader? = nil) {
         self.baseStatusLoader = baseStatusLoader
+        self.codexLifecycleLoader = codexLifecycleLoader
     }
 
     func snapshot() -> Snapshot {
@@ -171,9 +180,15 @@ final class StatusService {
         let now = Date().timeIntervalSince1970
         var snap = cached ?? Snapshot(claude: ClaudeStatus(), codex: CodexStatus(), ts: Int(now))
         var shouldRefresh = false
+        var shouldRefreshCodexLifecycle = false
         if now - cachedAt >= cacheTTL, !refreshInFlight {
             refreshInFlight = true
             shouldRefresh = true
+        }
+        if now - codexLifecycleCheckedAt >= codexLifecycleCacheTTL,
+           !codexLifecycleRefreshInFlight {
+            codexLifecycleRefreshInFlight = true
+            shouldRefreshCodexLifecycle = true
         }
         snap.ts = Int(now)
 
@@ -195,6 +210,9 @@ final class StatusService {
                 snap.codex.weeklyResetMin = codexUsage.weeklyResetMin
             }
         }
+        if let liveCodexStatus {
+            snap.codex.status = liveCodexStatus
+        }
         snap.claude.status = overrideStatus(snap.claude.status, with: claudeEvent, now: now)
         snap.codex.status = overrideStatus(snap.codex.status, with: codexEvent, now: now)
         snap.claude.needsInput = needsInput(claudeNeedsInputAt, now: now)
@@ -206,6 +224,9 @@ final class StatusService {
         if shouldRefresh {
             refreshQueue.async { [weak self] in self?.refreshBaseStatus() }
         }
+        if shouldRefreshCodexLifecycle {
+            lifecycleRefreshQueue.async { [weak self] in self?.refreshCodexLifecycleStatus() }
+        }
         return snap
     }
 
@@ -216,6 +237,18 @@ final class StatusService {
         cached = Snapshot(claude: statuses.0, codex: statuses.1, ts: Int(now))
         cachedAt = now
         refreshInFlight = false
+        lock.unlock()
+    }
+
+    private func refreshCodexLifecycleStatus() {
+        let status = codexLifecycleLoader?() ?? readLatestCodexLifecycleStatus()
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        if let status {
+            liveCodexStatus = status
+        }
+        codexLifecycleCheckedAt = now
+        codexLifecycleRefreshInFlight = false
         lock.unlock()
     }
 
@@ -308,6 +341,48 @@ final class StatusService {
             }
         }
         return status
+    }
+
+    private func readLatestCodexLifecycleStatus() -> String? {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: codexDir)
+        var latestURL: URL?
+        var latestMtime: Date = .distantPast
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
+        if let en = fm.enumerator(at: root, includingPropertiesForKeys: keys) {
+            for case let url as URL in en where url.pathExtension == "jsonl" {
+                guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                      values.isRegularFile == true,
+                      let mtime = values.contentModificationDate,
+                      mtime >= latestMtime else { continue }
+                latestMtime = mtime
+                latestURL = url
+            }
+        }
+        guard let latestURL,
+              let lines = Self.tailLines(latestURL, maxBytes: 256 * 1024) else { return nil }
+        return Self.codexLifecycleStatus(lines: lines)
+    }
+
+    private static func tailLines(_ url: URL, maxBytes: UInt64) -> [Substring]? {
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let end = try handle.seekToEnd()
+            let start = end > maxBytes ? end - maxBytes : 0
+            try handle.seek(toOffset: start)
+            let data = try handle.readToEnd() ?? Data()
+            var lines = String(decoding: data, as: UTF8.self)
+                .split(separator: "\n", omittingEmptySubsequences: true)
+            // A bounded tail usually begins in the middle of a JSON record.
+            // Dropping that fragment keeps JSON parsing deterministic.
+            if start > 0, !lines.isEmpty {
+                lines.removeFirst()
+            }
+            return lines
+        } catch {
+            return nil
+        }
     }
 
     static func codexTokenDelta(lines: [Substring], since dayStart: TimeInterval) -> Int {

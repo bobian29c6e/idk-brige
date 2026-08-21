@@ -79,6 +79,28 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(codex, "frames_ready", otakulink_sprite_frames_exist(false));
     cJSON_AddNumberToObject(codex, "w", OTAKULINK_GIF_WIDTH);
     cJSON_AddNumberToObject(codex, "h", OTAKULINK_GIF_HEIGHT);
+
+    const uint32_t sram_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const uint32_t psram_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    const size_t sram_total = heap_caps_get_total_size(sram_caps);
+    const size_t sram_free = heap_caps_get_free_size(sram_caps);
+    const size_t psram_total = heap_caps_get_total_size(psram_caps);
+    const size_t psram_free = heap_caps_get_free_size(psram_caps);
+    cJSON *memory = cJSON_AddObjectToObject(root, "memory");
+    cJSON_AddNumberToObject(memory, "sram_total_bytes", sram_total);
+    cJSON_AddNumberToObject(memory, "sram_used_bytes", sram_total - sram_free);
+    cJSON_AddNumberToObject(memory, "sram_free_bytes", sram_free);
+    cJSON_AddNumberToObject(memory, "sram_min_free_bytes",
+                            heap_caps_get_minimum_free_size(sram_caps));
+    cJSON_AddNumberToObject(memory, "sram_largest_free_bytes",
+                            heap_caps_get_largest_free_block(sram_caps));
+    cJSON_AddNumberToObject(memory, "psram_total_bytes", psram_total);
+    cJSON_AddNumberToObject(memory, "psram_used_bytes", psram_total - psram_free);
+    cJSON_AddNumberToObject(memory, "psram_free_bytes", psram_free);
+    cJSON_AddNumberToObject(memory, "psram_min_free_bytes",
+                            heap_caps_get_minimum_free_size(psram_caps));
+    cJSON_AddNumberToObject(memory, "psram_largest_free_bytes",
+                            heap_caps_get_largest_free_block(psram_caps));
     free(state);
     return send_json(req, root);
 }

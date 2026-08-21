@@ -31,6 +31,8 @@
 #define LCD_QSPI_D3 GPIO_NUM_39
 #define LCD_POWER_EN GPIO_NUM_2
 #define LCD_BACKLIGHT GPIO_NUM_1
+#define LCD_PIXEL_CLOCK_HZ (40 * 1000 * 1000)
+#define LCD_DRAW_ROWS 20
 #define NET_CHART_POINTS 120
 #define NET_QUEUE_SIZE 24
 #define MUSIC_COVER_W 128
@@ -41,6 +43,11 @@
 static const char *TAG = "OTAKULINK_LCD";
 static esp_lcd_panel_io_handle_t s_io;
 static SemaphoreHandle_t s_lvgl_lock;
+static SemaphoreHandle_t s_lcd_tx_done;
+static lv_color_t *s_draw_buffer;
+static lv_color_t *s_canvas;
+static bool s_canvas_dirty;
+static otakulink_rect_t s_canvas_dirty_area;
 static lv_obj_t *s_status_label;
 static lv_obj_t *s_detail_label;
 static bool s_backlight_pwm_ready;
@@ -209,33 +216,94 @@ static void nv3041a_init(void)
     vTaskDelay(pdMS_TO_TICKS(100));
 }
 
-static bool flush_done(esp_lcd_panel_io_handle_t io,
-                       esp_lcd_panel_io_event_data_t *event,
-                       void *user_context)
+static bool color_tx_done(esp_lcd_panel_io_handle_t io,
+                          esp_lcd_panel_io_event_data_t *event,
+                          void *user_context)
 {
     (void)io;
     (void)event;
-    lv_disp_flush_ready((lv_disp_drv_t *)user_context);
-    return false;
+    (void)user_context;
+    BaseType_t high_priority_task_woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_lcd_tx_done, &high_priority_task_woken);
+    return high_priority_task_woken == pdTRUE;
 }
 
 static void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixels)
 {
-    uint16_t x1 = area->x1;
-    uint16_t y1 = area->y1;
-    uint16_t x2 = area->x2;
-    uint16_t y2 = area->y2;
-    uint8_t columns[] = {x1 >> 8, x1 & 0xFF, x2 >> 8, x2 & 0xFF};
-    uint8_t rows[] = {y1 >> 8, y1 & 0xFF, y2 >> 8, y2 & 0xFF};
-
-    if (lcd_send_command(0x2A, columns, sizeof(columns)) != ESP_OK ||
-        lcd_send_command(0x2B, rows, sizeof(rows)) != ESP_OK ||
-        esp_lcd_panel_io_tx_color(s_io, 0x32002C00,
-                                  pixels,
-                                  (x2 - x1 + 1) * (y2 - y1 + 1) * sizeof(lv_color_t)) != ESP_OK) {
-        ESP_LOGE(TAG, "屏幕刷新提交失败");
-        lv_disp_flush_ready(driver);
+    otakulink_rect_t requested = {
+        .x1 = area->x1,
+        .y1 = area->y1,
+        .x2 = area->x2,
+        .y2 = area->y2,
+    };
+    otakulink_rect_t clipped = {0};
+    bool has_clipped = false;
+    if (s_canvas != NULL &&
+        otakulink_rect_include(&clipped, &has_clipped, &requested,
+                               OTAKULINK_LCD_WIDTH, OTAKULINK_LCD_HEIGHT)) {
+        const size_t source_width = (size_t)(area->x2 - area->x1 + 1);
+        const size_t copy_width = (size_t)(clipped.x2 - clipped.x1 + 1);
+        const size_t source_x = (size_t)(clipped.x1 - area->x1);
+        for (int16_t y = clipped.y1; y <= clipped.y2; ++y) {
+            const size_t source_y = (size_t)(y - area->y1);
+            memcpy(s_canvas + (size_t)y * OTAKULINK_LCD_WIDTH + clipped.x1,
+                   pixels + source_y * source_width + source_x,
+                   copy_width * sizeof(lv_color_t));
+        }
+        otakulink_rect_include(&s_canvas_dirty_area, &s_canvas_dirty, &clipped,
+                               OTAKULINK_LCD_WIDTH, OTAKULINK_LCD_HEIGHT);
     }
+    lv_disp_flush_ready(driver);
+}
+
+static esp_err_t present_canvas(void)
+{
+    if (!s_canvas_dirty) {
+        return ESP_OK;
+    }
+
+    const otakulink_rect_t dirty = s_canvas_dirty_area;
+    s_canvas_dirty = false;
+    const size_t width = (size_t)(dirty.x2 - dirty.x1 + 1);
+
+    for (int16_t y = dirty.y1; y <= dirty.y2; y += LCD_DRAW_ROWS) {
+        const int16_t remaining = dirty.y2 - y + 1;
+        const int16_t rows = remaining < LCD_DRAW_ROWS ? remaining : LCD_DRAW_ROWS;
+        for (int16_t row = 0; row < rows; ++row) {
+            memcpy(s_draw_buffer + (size_t)row * width,
+                   s_canvas + (size_t)(y + row) * OTAKULINK_LCD_WIDTH + dirty.x1,
+                   width * sizeof(lv_color_t));
+        }
+
+        const uint16_t x1 = (uint16_t)dirty.x1;
+        const uint16_t x2 = (uint16_t)dirty.x2;
+        const uint16_t y1 = (uint16_t)y;
+        const uint16_t y2 = (uint16_t)(y + rows - 1);
+        const uint8_t columns[] = {x1 >> 8, x1 & 0xFF, x2 >> 8, x2 & 0xFF};
+        const uint8_t row_window[] = {y1 >> 8, y1 & 0xFF, y2 >> 8, y2 & 0xFF};
+
+        while (xSemaphoreTake(s_lcd_tx_done, 0) == pdTRUE) {
+        }
+        esp_err_t err = lcd_send_command(0x2A, columns, sizeof(columns));
+        if (err == ESP_OK) {
+            err = lcd_send_command(0x2B, row_window, sizeof(row_window));
+        }
+        if (err == ESP_OK) {
+            err = esp_lcd_panel_io_tx_color(s_io, 0x32002C00, s_draw_buffer,
+                                            width * (size_t)rows * sizeof(lv_color_t));
+        }
+        if (err == ESP_OK &&
+            xSemaphoreTake(s_lcd_tx_done, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            err = ESP_ERR_TIMEOUT;
+        }
+        if (err != ESP_OK) {
+            otakulink_rect_include(&s_canvas_dirty_area, &s_canvas_dirty, &dirty,
+                                   OTAKULINK_LCD_WIDTH, OTAKULINK_LCD_HEIGHT);
+            ESP_LOGE(TAG, "屏幕画布提交失败: %s", esp_err_to_name(err));
+            return err;
+        }
+    }
+    return ESP_OK;
 }
 
 static void tick(void *argument)
@@ -250,6 +318,7 @@ static void lvgl_task(void *argument)
     while (true) {
         if (xSemaphoreTakeRecursive(s_lvgl_lock, portMAX_DELAY) == pdTRUE) {
             uint32_t wait_ms = lv_timer_handler();
+            present_canvas();
             xSemaphoreGiveRecursive(s_lvgl_lock);
             wait_ms = wait_ms < 5 ? 5 : wait_ms;
             wait_ms = wait_ms > 20 ? 20 : wait_ms;
@@ -871,26 +940,30 @@ esp_err_t otakulink_display_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    const size_t pixel_count = OTAKULINK_LCD_WIDTH * 20;
-    lv_color_t *buffer = heap_caps_malloc(pixel_count * sizeof(lv_color_t),
-                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (buffer == NULL) {
+    const size_t pixel_count = OTAKULINK_LCD_WIDTH * LCD_DRAW_ROWS;
+    const size_t canvas_pixels = OTAKULINK_LCD_WIDTH * OTAKULINK_LCD_HEIGHT;
+    s_draw_buffer = heap_caps_malloc(pixel_count * sizeof(lv_color_t),
+                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    s_canvas = heap_caps_calloc(canvas_pixels, sizeof(lv_color_t),
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_lcd_tx_done = xSemaphoreCreateBinary();
+    if (s_draw_buffer == NULL || s_canvas == NULL || s_lcd_tx_done == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
     static lv_disp_draw_buf_t draw_buffer;
     static lv_disp_drv_t display_driver;
-    lv_disp_draw_buf_init(&draw_buffer, buffer, NULL, pixel_count);
+    lv_disp_draw_buf_init(&draw_buffer, s_draw_buffer, NULL, pixel_count);
     lv_disp_drv_init(&display_driver);
 
     esp_lcd_panel_io_spi_config_t io_config = {
         .cs_gpio_num = LCD_QSPI_CS,
         .dc_gpio_num = -1,
         .spi_mode = 0,
-        .pclk_hz = 10 * 1000 * 1000,
+        .pclk_hz = LCD_PIXEL_CLOCK_HZ,
         .trans_queue_depth = 10,
-        .on_color_trans_done = flush_done,
-        .user_ctx = &display_driver,
+        .on_color_trans_done = color_tx_done,
+        .user_ctx = NULL,
         .lcd_cmd_bits = 32,
         .lcd_param_bits = 8,
         .flags.quad_mode = true,
@@ -917,7 +990,11 @@ esp_err_t otakulink_display_init(void)
     if (xTaskCreate(lvgl_task, "lvgl", 6144, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "480x272 NV3041A 显示初始化完成");
+    ESP_LOGI(TAG,
+             "480x272 NV3041A 显示初始化完成 QSPI=%dMHz 画布=%u字节(PSRAM) DMA条带=%u字节(SRAM)",
+             LCD_PIXEL_CLOCK_HZ / 1000000,
+             (unsigned)(canvas_pixels * sizeof(lv_color_t)),
+             (unsigned)(pixel_count * sizeof(lv_color_t)));
     return ESP_OK;
 }
 

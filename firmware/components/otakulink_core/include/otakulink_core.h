@@ -56,6 +56,13 @@ typedef struct {
     const uint8_t *pixel_data;
 } otakulink_sprite_frames_info_t;
 
+typedef struct {
+    int16_t x1;
+    int16_t y1;
+    int16_t x2;
+    int16_t y2;
+} otakulink_rect_t;
+
 bool otakulink_display_mode_parse(const char *value, otakulink_display_mode_t *out);
 const char *otakulink_display_mode_name(otakulink_display_mode_t mode);
 bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool has_update);
@@ -70,6 +77,9 @@ size_t otakulink_net_fresh_sample_count(int64_t previous_seq, int64_t current_se
 uint32_t otakulink_bridge_poll_delay_ms(otakulink_display_mode_t mode);
 bool otakulink_music_prefetch_enabled(bool connected, otakulink_display_mode_t mode,
                                       const char *bridge);
+bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,
+                            const otakulink_rect_t *area,
+                            int16_t width, int16_t height);
 bool otakulink_rgb565_rle_decode(const uint8_t *encoded, size_t encoded_size,
                                  uint8_t *output, size_t output_size);
 const char *otakulink_format_token_count(char *out, size_t size, int tokens);

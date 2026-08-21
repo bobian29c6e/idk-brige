@@ -262,6 +262,29 @@ static void test_rgb565_rle_decodes_shared_wire_format(void)
                                         output, sizeof(output) - 2));
 }
 
+static void test_dirty_rectangle_merges_and_clips_screen_updates(void)
+{
+    otakulink_rect_t dirty = {0};
+    bool has_dirty = false;
+    const otakulink_rect_t top = {0, 0, 479, 19};
+    const otakulink_rect_t bottom = {0, 20, 479, 271};
+    const otakulink_rect_t clipped = {-10, -8, 40, 12};
+    const otakulink_rect_t outside = {500, 300, 520, 320};
+
+    assert(otakulink_rect_include(&dirty, &has_dirty, &top, 480, 272));
+    assert(has_dirty);
+    assert(dirty.x1 == 0 && dirty.y1 == 0 && dirty.x2 == 479 && dirty.y2 == 19);
+
+    assert(otakulink_rect_include(&dirty, &has_dirty, &bottom, 480, 272));
+    assert(dirty.x1 == 0 && dirty.y1 == 0 && dirty.x2 == 479 && dirty.y2 == 271);
+
+    has_dirty = false;
+    assert(otakulink_rect_include(&dirty, &has_dirty, &clipped, 480, 272));
+    assert(dirty.x1 == 0 && dirty.y1 == 0 && dirty.x2 == 40 && dirty.y2 == 12);
+    assert(!otakulink_rect_include(&dirty, &has_dirty, &outside, 480, 272));
+    assert(dirty.x1 == 0 && dirty.y1 == 0 && dirty.x2 == 40 && dirty.y2 == 12);
+}
+
 int main(void)
 {
     test_music_mode_uses_fast_bridge_poll();
@@ -281,6 +304,7 @@ int main(void)
     test_token_count_uses_adaptive_units();
     test_media_time_uses_minutes_and_seconds();
     test_rgb565_rle_decodes_shared_wire_format();
+    test_dirty_rectangle_merges_and_clips_screen_updates();
     puts("host core tests passed");
     return 0;
 }

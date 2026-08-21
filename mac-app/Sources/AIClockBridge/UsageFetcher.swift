@@ -21,6 +21,8 @@ struct ProviderUsage {
 }
 
 final class UsageFetcher {
+    static let defaultAutoRefreshInterval: TimeInterval = 60
+
     private let lock = NSLock()
     private var _claude = ProviderUsage()
     private var _codex = ProviderUsage()
@@ -49,7 +51,7 @@ final class UsageFetcher {
         if let c = Self.loadCache(key: Self.codexCacheKey) { _codex = c }
     }
 
-    func startAutoRefresh(interval: TimeInterval = 120) {
+    func startAutoRefresh(interval: TimeInterval = UsageFetcher.defaultAutoRefreshInterval) {
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.refresh()

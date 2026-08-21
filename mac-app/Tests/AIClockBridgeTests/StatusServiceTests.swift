@@ -2,6 +2,38 @@ import XCTest
 @testable import AIClockBridge
 
 final class StatusServiceTests: XCTestCase {
+    func testCodexLifecycleProbeUpdatesWorkingToIdleWithinOneSecond() {
+        let stateLock = NSLock()
+        var lifecycle = "working"
+        let service = StatusService(
+            baseStatusLoader: {
+                (ClaudeStatus(status: "idle"), CodexStatus(status: "working"))
+            },
+            codexLifecycleLoader: {
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return lifecycle
+            })
+
+        let workingDeadline = Date().addingTimeInterval(1)
+        while service.snapshot().codex.status != "working", Date() < workingDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(service.snapshot().codex.status, "working")
+
+        stateLock.lock()
+        lifecycle = "idle"
+        stateLock.unlock()
+        let started = Date()
+        let idleDeadline = started.addingTimeInterval(1)
+        while service.snapshot().codex.status != "idle", Date() < idleDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        XCTAssertEqual(service.snapshot().codex.status, "idle")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+    }
+
     func testCodexLifecycleCompletionBeatsTrailingLogWrites() {
         func line(_ type: String) -> Substring {
             Substring("""
