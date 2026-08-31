@@ -19,7 +19,6 @@ sealed class TrayAppContext : ApplicationContext
     readonly ToolStripMenuItem _claudeUsageItem = new("Claude …") { Enabled = false };
     readonly ToolStripMenuItem _codexUsageItem = new("Codex …") { Enabled = false };
     readonly ToolStripMenuItem _deviceInfoItem = new("设备：未设置") { Enabled = false };
-    readonly Dictionary<string, ToolStripMenuItem> _modeItems = new();
 
     public TrayAppContext(StatusService service, UsageFetcher usage, NetSpeedMonitor netMonitor,
                           NowPlayingMonitor nowPlaying, int port)
@@ -71,47 +70,13 @@ sealed class TrayAppContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
 
         _menu.Items.Add(_deviceInfoItem);
-        _menu.Items.Add(MakeItem("自动查找并配对设备", async (_, _) => await AutoPairAction()));
-        _menu.Items.Add(MakeItem("设置设备地址…", (_, _) => SetDeviceAddress()));
-        _menu.Items.Add(MakeItem("打开设备网页", (_, _) => OpenDevicePage()));
-
-        var displayMenu = new ToolStripMenuItem("屏幕显示");
-        foreach (var (title, mode) in new[]
-        {
-            ("Claude", "claude"), ("Codex", "codex"),
-            ("Claude + Codex", "dual"), ("网速曲线", "net"), ("音乐播放", "music"),
-        })
-        {
-            var item = new ToolStripMenuItem(title);
-            item.Click += async (_, _) => await SetDisplayMode(mode);
-            _modeItems[mode] = item;
-            displayMenu.DropDownItems.Add(item);
-        }
-        _menu.Items.Add(displayMenu);
-        // (屏幕亮度在左键弹出的镜像页底部，做成滑条了)
-
-        _menu.Items.Add(MakeItem("更换桌宠动画…（petdex）", (_, _) => OpenPetPicker()));
-
-        var resetMenu = new ToolStripMenuItem("恢复默认动画");
-        foreach (var (title, slot) in new[] { ("Claude 恢复默认", "claude"), ("Codex 恢复默认", "codex") })
-        {
-            var item = new ToolStripMenuItem(title);
-            item.Click += async (_, _) => await ResetSprite(slot);
-            resetMenu.DropDownItems.Add(item);
-        }
-        _menu.Items.Add(resetMenu);
-
-        _menu.Items.Add(MakeItem("把本机设为设备桥接", async (_, _) => await PointBridgeHere()));
+        _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[0], async (_, _) => await AutoPairAction()));
+        _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[1], (_, _) => SetDeviceAddress()));
+        _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[2], async (_, _) => await PointBridgeHere()));
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(MakeItem("刷新", (_, _) =>
-        {
-            _usage.Refresh();
-            RefreshUsageLines();
-            _ = RefreshDeviceSection();
-        }));
-        _menu.Items.Add(MakeItem("桥接服务地址", (_, _) => ShowAddress()));
+        _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[3], (_, _) => ShowAddress()));
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(MakeItem("退出", (_, _) =>
+        _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[4], (_, _) =>
         {
             _trayIcon.Visible = false;
             Application.Exit();
@@ -135,11 +100,21 @@ sealed class TrayAppContext : ApplicationContext
 
     static string UsageLine(string name, ProviderUsage u, string weeklyLabel)
     {
-        if (u.Error != null && u.WeeklyPct == null) return $"{name}：{u.Error}";
-        if (!u.WeeklyPct.HasValue) return $"{name}：周额度未知";
-        var s = $"{weeklyLabel} {(int)u.WeeklyPct.Value}%";
-        if (u.WeeklyResetMin.HasValue) s += $"（{FmtMin(u.WeeklyResetMin.Value)}后重置）";
-        return $"{name}　{s}";
+        if (u.Error != null && u.PrimaryPct == null && u.WeeklyPct == null) return $"{name}：{u.Error}";
+        var parts = new List<string>();
+        if (Presentation.RemainingQuotaPercent(u.PrimaryPct) is double primary)
+        {
+            var part = $"5H {primary:F0}%";
+            if (u.PrimaryResetMin.HasValue) part += $"（{FmtMin(u.PrimaryResetMin.Value)}后重置）";
+            parts.Add(part);
+        }
+        if (Presentation.RemainingQuotaPercent(u.WeeklyPct) is double weekly)
+        {
+            var part = $"{weeklyLabel} {weekly:F0}%";
+            if (u.WeeklyResetMin.HasValue) part += $"（{FmtMin(u.WeeklyResetMin.Value)}后重置）";
+            parts.Add(part);
+        }
+        return parts.Count == 0 ? $"{name}：额度未知" : $"{name}　{string.Join(" · ", parts)}";
     }
 
     static string FmtMin(int min)
@@ -155,7 +130,6 @@ sealed class TrayAppContext : ApplicationContext
         if (host.Length == 0)
         {
             _deviceInfoItem.Text = "设备：未设置地址";
-            foreach (var item in _modeItems.Values) item.Checked = false;
             return;
         }
         _deviceInfoItem.Text = $"设备：{host}（连接中…）";
@@ -167,7 +141,6 @@ sealed class TrayAppContext : ApplicationContext
         catch (Exception)
         {
             _deviceInfoItem.Text = $"设备：{host}（无法连接）";
-            foreach (var item in _modeItems.Values) item.Checked = false;
             // self-heal: the device may have moved to a new DHCP address;
             // if it recently polled us from a different IP, adopt that.
             var seen = DeviceClient.LastSeenIp;
@@ -189,7 +162,6 @@ sealed class TrayAppContext : ApplicationContext
             : info.Mode == "claude" ? "Claude" : "Codex";
         _deviceInfoItem.Text =
             $"设备：{info.Ip} · 正在显示 {showing} · {string.Join(" ", sprites)}";
-        foreach (var (mode, item) in _modeItems) item.Checked = mode == info.Mode;
     }
 
     // MARK: - pairing

@@ -64,15 +64,17 @@ sealed class NetSpeedMonitor
     /// recent samples. `seq` is the total sample count; the device remembers
     /// the last seq it consumed and appends only the new entries, so its sweep
     /// runs at the true 4Hz cadence regardless of how often it polls.
-    public byte[] ToJson((int Cpu, int Mem)? stats = null)
+    public byte[] ToJson((int Cpu, int Mem)? stats = null,
+                         int historyPoints = 12, int? windowSamples = null)
     {
         int seq;
         Sample[] tail;
         lock (_lock)
         {
             seq = _totalSamples;
-            var skip = Math.Max(0, _samples.Count - 12);
-            tail = _samples.Skip(skip).ToArray();
+            var count = windowSamples ?? historyPoints;
+            var skip = Math.Max(0, _samples.Count - count);
+            tail = Downsample(_samples.Skip(skip).ToArray(), historyPoints);
         }
         var smoothed = CurrentSmoothed;
         var dict = new Dictionary<string, object>
@@ -92,6 +94,21 @@ sealed class NetSpeedMonitor
             dict["mem_pct"] = stats.Value.Mem;
         }
         return JsonSerializer.SerializeToUtf8Bytes(dict);
+    }
+
+    public static Sample[] Downsample(Sample[] input, int maxPoints)
+    {
+        if (maxPoints <= 0 || input.Length <= maxPoints) return input;
+        var output = new Sample[maxPoints];
+        for (var index = 0; index < maxPoints; index++)
+        {
+            var start = index * input.Length / maxPoints;
+            var end = Math.Max(start + 1, (index + 1) * input.Length / maxPoints);
+            var slice = input[start..end];
+            output[index] = new Sample(slice.Average(sample => sample.Rx),
+                                       slice.Average(sample => sample.Tx));
+        }
+        return output;
     }
 
     public static string FormatSpeed(double bps)

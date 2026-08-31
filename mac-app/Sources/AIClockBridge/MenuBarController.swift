@@ -130,11 +130,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private static func usageLine(name: String, u: ProviderUsage, weeklyLabel: String) -> String {
-        if let err = u.error, u.weeklyPct == nil { return "\(name)：\(err)" }
-        guard let p = remainingQuotaPercent(u.weeklyPct) else { return "\(name)：周额度未知" }
-        var s = "\(weeklyLabel) \(Int(p.rounded()))%"
-        if let m = u.weeklyResetMin { s += "（\(fmtMin(m))后重置）" }
-        return "\(name)　\(s)"
+        if let err = u.error, u.primaryPct == nil, u.weeklyPct == nil { return "\(name)：\(err)" }
+        var parts: [String] = []
+        if let p = remainingQuotaPercent(u.primaryPct) {
+            var item = "5H \(Int(p.rounded()))%"
+            if let m = u.primaryResetMin { item += "（\(fmtMin(m))后重置）" }
+            parts.append(item)
+        }
+        if let p = remainingQuotaPercent(u.weeklyPct) {
+            var item = "\(weeklyLabel) \(Int(p.rounded()))%"
+            if let m = u.weeklyResetMin { item += "（\(fmtMin(m))后重置）" }
+            parts.append(item)
+        }
+        return parts.isEmpty ? "\(name)：额度未知" : "\(name)　\(parts.joined(separator: " · "))"
     }
 
     private static func fmtMin(_ min: Int) -> String {

@@ -126,8 +126,7 @@ bool otakulink_wifi_should_provision(unsigned disconnect_count)
 
 double otakulink_effective_quota_pct(double primary_pct, double weekly_pct)
 {
-    (void)primary_pct;
-    return weekly_pct;
+    return primary_pct >= 0 ? primary_pct : weekly_pct;
 }
 
 double otakulink_remaining_quota_pct(double used_pct)

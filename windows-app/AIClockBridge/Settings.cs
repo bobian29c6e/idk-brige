@@ -41,6 +41,7 @@ static class Settings
     {
         lock (Lock)
         {
+            if (Values.TryGetValue(key, out var current) && !ValueChanged(current, value)) return;
             Values[key] = value;
             try
             {
@@ -54,4 +55,7 @@ static class Settings
             }
         }
     }
+
+    internal static bool ValueChanged(string current, string next) =>
+        !string.Equals(current, next, StringComparison.Ordinal);
 }

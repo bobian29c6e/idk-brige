@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Text.Json;
 using Windows.Media.Control;
@@ -32,18 +33,20 @@ sealed class NowPlayingMonitor
     GlobalSystemMediaTransportControlsSessionManager _manager;
     MediaSnapshot _snapshot = new();
     byte[] _coverRgb565 = Array.Empty<byte>();
+    byte[] _coverJpeg = Array.Empty<byte>();
     int _lastArtworkHash;
     bool _polling;
     // Pre-rendered title/artist strip for the device. The firmware's built-in
     // fonts are ASCII-only, so CJK titles drew as nothing — instead the PC
-    // renders the text with real system fonts into a 232x44 RGB565 bitmap
+    // renders the text with real system fonts into a 232x84 RGB565 bitmap
     // that the firmware blits like the cover art. rev bumps on text change.
     byte[] _textRgb565 = Array.Empty<byte>();
+    byte[] _textRle = Array.Empty<byte>();
     int _textRev;
     string _lastTextKey;
 
     public const int TextW = 232;
-    public const int TextH = 44;
+    public const int TextH = 84;
     // The session manager returns a transient empty payload around track
     // changes or system load spikes. Only accept "nothing playing" after
     // several consecutive empties so real metadata isn't wiped by a single
@@ -69,11 +72,14 @@ sealed class NowPlayingMonitor
         get { lock (_lock) return _textRgb565; }
     }
 
+    public byte[] CoverJpeg { get { lock (_lock) return _coverJpeg; } }
+    public byte[] TextRle { get { lock (_lock) return _textRle; } }
+
     public void Start()
     {
         _ = Poll();
         _timer = new System.Threading.Timer(_ => _ = Poll(), null,
-            TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
     }
 
     public byte[] ToJson()
@@ -107,7 +113,7 @@ sealed class NowPlayingMonitor
     void RenderTextIfNeeded()
     {
         var s = Snapshot;
-        var key = s.Title + "\n" + s.Artist;
+        var key = s.Title + "\n" + s.Artist + "\n" + s.Album;
         lock (_lock)
         {
             if (key == _lastTextKey) return;
@@ -115,21 +121,24 @@ sealed class NowPlayingMonitor
         var rendered = RenderTextStrip(
             title: s.Title.Length == 0 ? "No Music" : s.Title,
             titleColor: s.Title.Length == 0 ? Color.Gray : Color.White,
-            artist: s.Artist);
+            artist: s.Artist,
+            album: s.Album);
         lock (_lock)
         {
             if (key != _lastTextKey) // re-check under lock (poll may race)
             {
                 _lastTextKey = key;
                 _textRgb565 = rendered ?? Array.Empty<byte>();
+                _textRle = rendered == null ? Array.Empty<byte>()
+                    : MusicAssetCodec.EncodeRgb565Rle(rendered);
                 _textRev++;
             }
         }
     }
 
-    /// 232x44 strip: title (16px semibold, centered, truncated) over artist
-    /// (12px, grey). Black background, output big-endian RGB565 like the cover.
-    static byte[] RenderTextStrip(string title, Color titleColor, string artist)
+    /// 232x84 strip: two title lines, artist and album, pre-rendered with a
+    /// Windows CJK font so the ESP never has to render Japanese glyphs.
+    static byte[] RenderTextStrip(string title, Color titleColor, string artist, string album)
     {
         try
         {
@@ -141,21 +150,25 @@ sealed class NowPlayingMonitor
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 using var fmt = new StringFormat
                 {
-                    Alignment = StringAlignment.Center,
-                    LineAlignment = StringAlignment.Center,
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Near,
                     Trimming = StringTrimming.EllipsisCharacter,
-                    FormatFlags = StringFormatFlags.NoWrap,
                 };
-                using var titleFont = new Font("Microsoft YaHei UI", 16, FontStyle.Bold,
+                using var titleFont = new Font("Microsoft YaHei UI", 17, FontStyle.Bold,
                                                GraphicsUnit.Pixel);
-                using var artistFont = new Font("Microsoft YaHei UI", 12, FontStyle.Regular,
+                using var artistFont = new Font("Microsoft YaHei UI", 13, FontStyle.Regular,
                                                 GraphicsUnit.Pixel);
+                using var albumFont = new Font("Microsoft YaHei UI", 11, FontStyle.Regular,
+                                               GraphicsUnit.Pixel);
                 using var titleBrush = new SolidBrush(titleColor);
                 using var artistBrush = new SolidBrush(Color.FromArgb(184, 184, 184));
+                using var albumBrush = new SolidBrush(Color.FromArgb(107, 107, 107));
                 g.DrawString(title, titleFont, titleBrush,
-                             new RectangleF(2, 3, TextW - 4, 22), fmt);
+                             new RectangleF(2, 0, TextW - 4, 44), fmt);
                 g.DrawString(artist, artistFont, artistBrush,
-                             new RectangleF(2, 27, TextW - 4, 16), fmt);
+                             new RectangleF(2, 48, TextW - 4, 18), fmt);
+                g.DrawString(album, albumFont, albumBrush,
+                             new RectangleF(2, 68, TextW - 4, 15), fmt);
             }
             return Rgb565.Encode(bmp);
         }
@@ -247,20 +260,25 @@ sealed class NowPlayingMonitor
         if (ShouldIgnoreAsTransientEmpty(next)) return;
 
         var artworkHash = ArtworkHash(artworkData);
-        var cover = artworkData != null ? MakeCoverRgb565(artworkData, CoverW, CoverH) : null;
+        bool artworkChanged;
+        lock (_lock) artworkChanged = ArtworkChange.ShouldDecode(artworkHash, _lastArtworkHash);
+        var cover = artworkChanged ? MakeCoverRgb565(artworkData, CoverW, CoverH) : null;
+        var coverJpeg = artworkChanged ? MakeCoverJpeg(artworkData, CoverW, CoverH) : null;
 
         lock (_lock)
         {
             next.ArtworkRev = _snapshot.ArtworkRev;
-            if (artworkHash != 0 && artworkHash != _lastArtworkHash && cover != null)
+            if (artworkChanged && cover != null)
             {
                 _coverRgb565 = cover;
+                _coverJpeg = coverJpeg ?? Array.Empty<byte>();
                 _lastArtworkHash = artworkHash;
                 next.ArtworkRev++;
             }
             else if (artworkHash == 0 && _lastArtworkHash != 0)
             {
                 _coverRgb565 = Array.Empty<byte>();
+                _coverJpeg = Array.Empty<byte>();
                 _lastArtworkHash = 0;
                 next.ArtworkRev++;
             }
@@ -323,23 +341,43 @@ sealed class NowPlayingMonitor
     {
         try
         {
-            using var ms = new MemoryStream(data);
-            using var src = Image.FromStream(ms);
-            using var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.Clear(Color.Black);
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                var scale = Math.Max((float)w / src.Width, (float)h / src.Height);
-                var dw = src.Width * scale;
-                var dh = src.Height * scale;
-                g.DrawImage(src, (w - dw) / 2, (h - dh) / 2, dw, dh);
-            }
+            using var bmp = MakeCoverBitmap(data, w, h);
             return Rgb565.Encode(bmp);
         }
         catch
         {
             return null;
         }
+    }
+
+    static byte[] MakeCoverJpeg(byte[] data, int w, int h)
+    {
+        try
+        {
+            using var bmp = MakeCoverBitmap(data, w, h);
+            using var output = new MemoryStream();
+            var codec = ImageCodecInfo.GetImageEncoders()
+                .First(encoder => encoder.FormatID == ImageFormat.Jpeg.Guid);
+            using var parameters = new EncoderParameters(1);
+            parameters.Param[0] = new EncoderParameter(Encoder.Quality, 72L);
+            bmp.Save(output, codec, parameters);
+            return output.ToArray();
+        }
+        catch { return null; }
+    }
+
+    static Bitmap MakeCoverBitmap(byte[] data, int w, int h)
+    {
+        using var stream = new MemoryStream(data);
+        using var source = Image.FromStream(stream);
+        var bitmap = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        using var graphics = Graphics.FromImage(bitmap);
+        graphics.Clear(Color.Black);
+        graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        var scale = Math.Max((float)w / source.Width, (float)h / source.Height);
+        var drawWidth = source.Width * scale;
+        var drawHeight = source.Height * scale;
+        graphics.DrawImage(source, (w - drawWidth) / 2, (h - drawHeight) / 2, drawWidth, drawHeight);
+        return bitmap;
     }
 }

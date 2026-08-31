@@ -30,8 +30,10 @@ private func decodeCover(_ data: Data, w: Int, h: Int) -> CGImage? {
 
 struct MirrorAgentState {
     var status = "offline"
-    var pct: Double?
-    var resetMin: Int?
+    var primaryPct: Double?
+    var primaryResetMin: Int?
+    var weeklyPct: Double?
+    var weeklyResetMin: Int?
     var tokens = 0
     var needsInput = false
 }
@@ -123,8 +125,6 @@ final class MirrorView: NSView {
     }
 
     private func drawDual(_ ctx: CGContext) {
-        let claudeRemaining = remainingQuotaPercent(claude.pct)
-        let codexRemaining = remainingQuotaPercent(codex.pct)
         drawText("CLAUDE", rect: NSRect(x: 18, y: 10, width: 204, height: 28),
                  size: 20, color: NSColor(hex: 0xe69b6c), weight: .bold)
         drawText("CODEX", rect: NSRect(x: 258, y: 10, width: 204, height: 28),
@@ -135,17 +135,12 @@ final class MirrorView: NSView {
                    rect: CGRect(x: 300, y: 43, width: 120, height: 120), ctx: ctx)
         drawAgentStatus(claude, x: 20, y: 169, width: 200)
         drawAgentStatus(codex, x: 260, y: 169, width: 200)
-        drawQuota(claudeRemaining, x: 30, y: 201, width: 180, color: NSColor(hex: 0xe69b6c))
-        drawQuota(codexRemaining, x: 270, y: 201, width: 180, color: NSColor(hex: 0x69d6a5))
-        drawText(weekRemainingText(claude.pct), rect: NSRect(x: 30, y: 218, width: 180, height: 20),
-                 size: 14, color: NSColor(hex: 0x7f8a98))
-        drawText(weekRemainingText(codex.pct), rect: NSRect(x: 270, y: 218, width: 180, height: 20),
-                 size: 14, color: NSColor(hex: 0x7f8a98))
+        drawCompactQuotas(claude, x: 30, color: NSColor(hex: 0xe69b6c))
+        drawCompactQuotas(codex, x: 270, color: NSColor(hex: 0x69d6a5))
     }
 
     private func drawAgent(claude isClaude: Bool, ctx: CGContext) {
         let agent = isClaude ? claude : codex
-        let remaining = remainingQuotaPercent(agent.pct)
         let accent = NSColor(hex: isClaude ? 0xe69b6c : 0x69d6a5)
         let frames = isClaude ? claudeFrames : codexFrames
         let index = isClaude ? claudeFrameIndex : codexFrameIndex
@@ -154,13 +149,15 @@ final class MirrorView: NSView {
                  size: 28, color: accent, weight: .bold)
         drawSprite(frames, index: index, rect: CGRect(x: 42, y: 56, width: 150, height: 150), ctx: ctx)
         drawAgentStatus(agent, x: 245, y: 72, width: 210, fontSize: 20)
-        drawText(remaining.map { "\(Int($0.rounded()))%" } ?? "--%",
-                 rect: NSRect(x: 245, y: 116, width: 210, height: 38),
-                 size: 28, color: accent, alignment: .center, weight: .bold)
-        drawQuota(remaining, x: 260, y: 158, width: 180, color: accent)
-        drawText(resetText(agent.resetMin),
-                 rect: NSRect(x: 245, y: 180, width: 210, height: 22),
-                 size: 14, color: NSColor(hex: 0x8e99a7), alignment: .center)
+        if agent.primaryPct != nil {
+            drawQuotaRow("5H", usedPct: agent.primaryPct, resetMin: agent.primaryResetMin,
+                         x: 245, y: 98, width: 210, color: accent)
+            drawQuotaRow("WEEK", usedPct: agent.weeklyPct, resetMin: agent.weeklyResetMin,
+                         x: 245, y: 157, width: 210, color: accent)
+        } else {
+            drawQuotaRow("WEEK", usedPct: agent.weeklyPct, resetMin: agent.weeklyResetMin,
+                         x: 245, y: 108, width: 210, color: accent, emphasized: true)
+        }
         drawText("TOKENS \(compactTokenCount(agent.tokens))",
                  rect: NSRect(x: 245, y: 229, width: 210, height: 28),
                  size: 20, color: NSColor(hex: 0xf5f7fa), alignment: .center, weight: .medium)
@@ -172,8 +169,37 @@ final class MirrorView: NSView {
                  size: fontSize, color: agent.needsInput ? .systemRed : NSColor(hex: 0xf5f7fa))
     }
 
-    private func weekRemainingText(_ usedPct: Double?) -> String {
-        remainingQuotaPercent(usedPct).map { "WEEK \(Int($0.rounded()))%" } ?? "WEEK --"
+    private func drawCompactQuotas(_ agent: MirrorAgentState, x: CGFloat, color: NSColor) {
+        if agent.primaryPct != nil {
+            drawText(quotaText("5H", agent.primaryPct), rect: NSRect(x: x, y: 187, width: 180, height: 13),
+                     size: 11, color: NSColor(hex: 0x7f8a98))
+            drawQuota(remainingQuotaPercent(agent.primaryPct), x: x, y: 201, width: 180, color: color)
+            drawText(quotaText("WEEK", agent.weeklyPct), rect: NSRect(x: x, y: 211, width: 180, height: 13),
+                     size: 11, color: NSColor(hex: 0x7f8a98))
+            drawQuota(remainingQuotaPercent(agent.weeklyPct), x: x, y: 225, width: 180, color: color)
+        } else {
+            drawQuota(remainingQuotaPercent(agent.weeklyPct), x: x, y: 201, width: 180, color: color)
+            drawText(quotaText("WEEK", agent.weeklyPct), rect: NSRect(x: x, y: 218, width: 180, height: 20),
+                     size: 14, color: NSColor(hex: 0x7f8a98))
+        }
+    }
+
+    private func drawQuotaRow(_ label: String, usedPct: Double?, resetMin: Int?,
+                              x: CGFloat, y: CGFloat, width: CGFloat, color: NSColor,
+                              emphasized: Bool = false) {
+        let remaining = remainingQuotaPercent(usedPct)
+        drawText(label, rect: NSRect(x: x, y: y, width: 54, height: 18),
+                 size: emphasized ? 14 : 12, color: NSColor(hex: 0x8e99a7), weight: .bold)
+        drawText(remaining.map { "\(Int($0.rounded()))%" } ?? "--%",
+                 rect: NSRect(x: x + 54, y: y - 4, width: width - 54, height: 28),
+                 size: emphasized ? 28 : 22, color: color, alignment: .right, weight: .bold)
+        drawQuota(remaining, x: x + 15, y: y + 25, width: width - 15, color: color)
+        drawText(resetText(resetMin), rect: NSRect(x: x, y: y + 34, width: width, height: 16),
+                 size: 11, color: NSColor(hex: 0x8e99a7), alignment: .right)
+    }
+
+    private func quotaText(_ label: String, _ usedPct: Double?) -> String {
+        remainingQuotaPercent(usedPct).map { "\(label) \(Int($0.rounded()))%" } ?? "\(label) --"
     }
 
     private func resetText(_ minutes: Int?) -> String {
@@ -459,13 +485,18 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
             mirror.setNetHistory(history)
         }
         let snapshot = service.snapshot()
-        mirror.claude = MirrorAgentState(status: snapshot.claude.status, pct: snapshot.claude.sevenDayPct,
-                                         resetMin: snapshot.claude.sevenDayResetMin,
+        mirror.claude = MirrorAgentState(status: snapshot.claude.status,
+                                         primaryPct: snapshot.claude.fiveHourPct,
+                                         primaryResetMin: snapshot.claude.fiveHourResetMin,
+                                         weeklyPct: snapshot.claude.sevenDayPct,
+                                         weeklyResetMin: snapshot.claude.sevenDayResetMin,
                                          tokens: snapshot.claude.tokensToday,
                                          needsInput: snapshot.claude.needsInput)
         mirror.codex = MirrorAgentState(status: snapshot.codex.status,
-                                        pct: snapshot.codex.weeklyPct,
-                                        resetMin: snapshot.codex.weeklyResetMin,
+                                        primaryPct: snapshot.codex.primaryPct,
+                                        primaryResetMin: snapshot.codex.primaryResetMin,
+                                        weeklyPct: snapshot.codex.weeklyPct,
+                                        weeklyResetMin: snapshot.codex.weeklyResetMin,
                                         tokens: snapshot.codex.tokensToday,
                                         needsInput: snapshot.codex.needsInput)
         if info.effective == "music" {

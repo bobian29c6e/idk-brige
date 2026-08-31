@@ -31,11 +31,25 @@ static class Program
         var nowPlaying = new NowPlayingMonitor();
         nowPlaying.Start();
         service.MusicPlayingProvider = () => nowPlaying.Snapshot.Playing;
+
+        byte[] StatusPayload() => service.Snapshot().ToJson();
+        byte[] CombinedPayload(bool net = false, bool music = false)
+        {
+            var stats = SystemStatsMonitor.Snapshot();
+            var netData = net ? netMonitor.ToJson(stats, historyPoints: 120, windowSamples: 240) : null;
+            var musicData = music ? nowPlaying.ToJson() : null;
+            return BridgeSnapshot.Compose(StatusPayload(), netData, musicData)
+                ?? Encoding.UTF8.GetBytes("{}");
+        }
+
         var server = new MiniHttpServer(Port,
             routes: new()
             {
-                ["/"] = () => service.Snapshot().ToJson(),
-                ["/status"] = () => service.Snapshot().ToJson(),
+                ["/"] = StatusPayload,
+                ["/status"] = StatusPayload,
+                ["/snapshot"] = () => CombinedPayload(music: true),
+                ["/snapshot/net"] = () => CombinedPayload(net: true, music: true),
+                ["/snapshot/music"] = () => CombinedPayload(music: true),
                 ["/net"] = () => netMonitor.ToJson(SystemStatsMonitor.Snapshot()),
                 ["/music"] = () => nowPlaying.ToJson(),
             },
@@ -43,6 +57,8 @@ static class Program
             {
                 ["/music/cover.raw"] = () => nowPlaying.CoverRgb565,
                 ["/music/text.raw"] = () => nowPlaying.TextRgb565,
+                ["/music/cover.jpg"] = () => nowPlaying.CoverJpeg,
+                ["/music/text.rle"] = () => nowPlaying.TextRle,
             },
             postRoutes: new()
             {
@@ -79,7 +95,8 @@ static class Program
         // outright when no device is configured yet.
         server.OnRequest = (path, ip) =>
         {
-            if (path != "/status" && path != "/net" && path != "/music") return;
+            if (path != "/status" && path != "/net" && path != "/music"
+                && !path.StartsWith("/snapshot")) return;
             if (ip == "127.0.0.1" || ip == "::1" || ip.Length == 0) return;
             DeviceClient.DevicePollAt = DateTime.UtcNow;
             DeviceClient.LastSeenIp = ip;
@@ -89,8 +106,22 @@ static class Program
         // erased device knows no bridge host, so it never polls anyone): if the
         // device stays silent, find it ourselves and hand it our address.
         using var pairingWatchdog = new System.Threading.Timer(
-            _ => _ = DeviceClient.HealPairingIfNeeded(Port), null,
+            _ =>
+            {
+                _ = DeviceClient.HealPairingIfNeeded(Port);
+                _ = DeviceClient.SyncMissingSpriteFrames(service.Snapshot);
+            }, null,
             TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
+        using var codexPetStateTimer = new System.Threading.Timer(_ =>
+        {
+            if (DeviceClient.Host.Length > 0)
+                CodexDesktopPetSyncCoordinator.Shared.Update(service.Snapshot());
+        }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            await DeviceClient.SyncMissingSpriteFrames(service.Snapshot);
+        });
 
         try
         {

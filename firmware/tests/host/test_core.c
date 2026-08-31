@@ -199,11 +199,11 @@ static void test_multipart_gif_extracts_only_the_file_payload(void)
                                             &payload, &payload_size));
 }
 
-static void test_quota_display_uses_weekly_only(void)
+static void test_quota_display_prefers_primary_window(void)
 {
-    assert(otakulink_effective_quota_pct(25.0, 40.0) == 40.0);
+    assert(otakulink_effective_quota_pct(25.0, 40.0) == 25.0);
     assert(otakulink_effective_quota_pct(-1.0, 40.0) == 40.0);
-    assert(otakulink_effective_quota_pct(25.0, -1.0) == -1.0);
+    assert(otakulink_effective_quota_pct(25.0, -1.0) == 25.0);
     assert(otakulink_effective_quota_pct(-1.0, -1.0) == -1.0);
 }
 
@@ -298,7 +298,7 @@ int main(void)
     test_wifi_credentials_and_retry_policy();
     test_captive_dns_reply_points_to_setup_page();
     test_multipart_gif_extracts_only_the_file_payload();
-    test_quota_display_uses_weekly_only();
+    test_quota_display_prefers_primary_window();
     test_remaining_quota_converts_and_clamps_used_percent();
     test_net_tail_consumes_only_unseen_samples();
     test_token_count_uses_adaptive_units();

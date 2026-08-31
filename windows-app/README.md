@@ -7,11 +7,10 @@
 
 - **左键托盘图标** → ESP32-S3 的 480×272 屏幕镜像（Claude、Codex、双角色、
   网速和手动音乐页），底部提供五种固定模式切换
-- **右键托盘图标** → 控制菜单：Claude/Codex 完整额度（5h/周 + 重置倒计时）、
-  自动查找并配对设备、设置设备地址、屏幕显示模式、petdex 桌宠画廊、恢复默认动画、
-  把本机设为设备桥接、桥接服务地址
-- 本地 HTTP 服务 `0.0.0.0:8765`：`/status`、`/net`、`/music`、`/music/cover.raw`、
-  `/music/text.raw`、`POST /event`（Claude Code / Codex hooks 秒级状态推送）
+- **右键托盘图标** → Claude/Codex 周剩余额度、设备状态、自动查找并配对、设置设备地址、
+  把本机设为设备桥接、桥接服务地址和退出
+- 本地 HTTP 服务 `0.0.0.0:8765`：`/status`、`/snapshot*`、`/net`、`/music`、
+  `/music/cover.jpg`、`/music/text.rle`、RAW 回退接口和 `POST /event`
 - 数据来源同 Mac 版：`%USERPROFILE%\.claude\projects` / `%USERPROFILE%\.codex\sessions`
   的 JSONL 日志 + 各自官方用量接口（凭据读
   `%USERPROFILE%\.claude\.credentials.json` 和 `%USERPROFILE%\.codex\auth.json`，
@@ -19,12 +18,14 @@
 - 音乐页读系统级 Now Playing（WinRT `GlobalSystemMediaTransportControlsSessionManager`，
   Spotify / 浏览器 / 本地播放器都能识别）；网速取物理网卡（以太网/WiFi）字节计数，
   4Hz 采样，排除 VPN/虚拟网卡
+- Codex 桌宠读取官方 ChatGPT/Codex 桌面程序当前选择的 avatar，根据工作状态切换动画，
+  并把同一套 GIF 和 RGB565 帧包同步给 ESP；读取失败时回退内置默认宠物
+- Codex 生命周期每 250ms 最多读取一次最新日志尾部，完整日志扫描放在后台；额度每 60 秒刷新
 
-与 Mac 版的差异：
+平台差异：
 
 - 无固件刷写入口（刷写请用网页版刷写工具）
-- 唯一的第三方依赖是 [ImageSharp](https://github.com/SixLabors/ImageSharp)——
-  System.Drawing 解不了 petdex 的 WebP 精灵图、也编不了多帧 GIF
+- Windows 使用 WinForms、WinRT 和 ImageSharp 实现相同功能
 
 ## 构建 / 运行
 
@@ -50,8 +51,13 @@ dotnet publish -c Release -r win-x64 --self-contained false
 ## 验证
 
 ```powershell
+dotnet test ..\AIClockBridge.Tests\AIClockBridge.Tests.csproj
 curl.exe -s http://localhost:8765/status | python -m json.tool
+curl.exe -s http://localhost:8765/snapshot | python -m json.tool
 ```
+
+macOS 交叉验证已通过纯逻辑单元测试、Windows 目标编译和 `win-x64` Release publish。
+官方桌宠安装路径、WinRT 音乐源和 ESP 五页面仍必须在真实 Windows 机器上做最终验收。
 
 配置持久化在 `%APPDATA%\AIClockBridge\settings.json`（设备地址等）。
 
@@ -62,8 +68,8 @@ curl.exe -s http://localhost:8765/status | python -m json.tool
 | `Program.cs` | `main.swift` | 入口 + 路由表 + 被动发现 |
 | `TrayAppContext.cs` | `MenuBarController.swift` | 托盘图标 + 控制菜单 |
 | `MirrorForm.cs` | `MirrorPopover.swift` | 480×272 屏幕镜像弹窗 |
-| `PetPickerForm.cs` | `PetPickerWindow.swift` | petdex 桌宠选择器 |
-| `PetdexService.cs` | `PetdexService.swift` | manifest / 精灵图 / GIF 合成 |
+| `CodexDesktopPetSource.cs` | `CodexDesktopPetSource.swift` | 官方 avatar / ASAR / 状态动画同步 |
+| `SpriteFramePackage.cs` | `SpriteFramePackage.swift` | ESP RGB565 动画帧包 |
 | `StatusService.cs` | `StatusReader.swift` | JSONL 日志扫描 + hook 事件 |
 | `UsageFetcher.cs` | `UsageFetcher.swift` | 官方额度接口 |
 | `NetSpeedMonitor.cs` | `NetSpeedMonitor.swift` | 4Hz 网速采样环 |

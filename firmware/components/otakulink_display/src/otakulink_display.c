@@ -60,6 +60,12 @@ static lv_obj_t *s_claude_quota;
 static lv_obj_t *s_codex_quota;
 static lv_obj_t *s_claude_quota_text;
 static lv_obj_t *s_codex_quota_text;
+static lv_obj_t *s_claude_primary_quota;
+static lv_obj_t *s_codex_primary_quota;
+static lv_obj_t *s_claude_primary_quota_text;
+static lv_obj_t *s_codex_primary_quota_text;
+static lv_obj_t *s_claude_primary_reset;
+static lv_obj_t *s_codex_primary_reset;
 static lv_obj_t *s_claude_reset;
 static lv_obj_t *s_codex_reset;
 static lv_obj_t *s_claude_tokens;
@@ -378,6 +384,12 @@ static void reset_scene(void)
     s_codex_quota = NULL;
     s_claude_quota_text = NULL;
     s_codex_quota_text = NULL;
+    s_claude_primary_quota = NULL;
+    s_codex_primary_quota = NULL;
+    s_claude_primary_quota_text = NULL;
+    s_codex_primary_quota_text = NULL;
+    s_claude_primary_reset = NULL;
+    s_codex_primary_reset = NULL;
     s_claude_reset = NULL;
     s_codex_reset = NULL;
     s_claude_tokens = NULL;
@@ -564,6 +576,11 @@ static void build_agent_page(bool claude)
         s_claude_quota = create_quota_bar(260, 158, 180, accent);
         s_claude_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
                                lv_color_hex(0x8E99A7), 245, 180, 210);
+        s_claude_primary_quota_text = label(lv_scr_act(), "5H --", &lv_font_montserrat_20,
+                                            accent, 245, 98, 210);
+        s_claude_primary_quota = create_quota_bar(260, 125, 180, accent);
+        s_claude_primary_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
+                                       lv_color_hex(0x8E99A7), 245, 138, 210);
         s_claude_tokens = label(lv_scr_act(), "TOKENS 0", &lv_font_montserrat_20,
                                 lv_color_hex(0xF5F7FA), 245, 229, 210);
     } else {
@@ -575,6 +592,11 @@ static void build_agent_page(bool claude)
         s_codex_quota = create_quota_bar(260, 158, 180, accent);
         s_codex_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
                               lv_color_hex(0x8E99A7), 245, 180, 210);
+        s_codex_primary_quota_text = label(lv_scr_act(), "5H --", &lv_font_montserrat_20,
+                                           accent, 245, 98, 210);
+        s_codex_primary_quota = create_quota_bar(260, 125, 180, accent);
+        s_codex_primary_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
+                                      lv_color_hex(0x8E99A7), 245, 138, 210);
         s_codex_tokens = label(lv_scr_act(), "TOKENS 0", &lv_font_montserrat_20,
                                lv_color_hex(0xF5F7FA), 245, 229, 210);
     }
@@ -714,11 +736,13 @@ static void format_reset(char *out, size_t size, int minutes)
     }
 }
 
-static void render_agent(lv_obj_t *status_label, lv_obj_t *quota_bar,
-                         lv_obj_t *quota_text, lv_obj_t *reset_label,
+static void render_agent(lv_obj_t *status_label, lv_obj_t *primary_quota_bar,
+                         lv_obj_t *primary_quota_text, lv_obj_t *primary_reset_label,
+                         lv_obj_t *quota_bar, lv_obj_t *quota_text, lv_obj_t *reset_label,
                          lv_obj_t *tokens_label,
                          const otakulink_agent_state_t *agent)
 {
+    bool show_primary = agent->primary_pct >= 0 && primary_quota_text != NULL;
     double used_pct = otakulink_effective_quota_pct(agent->primary_pct, agent->weekly_pct);
     double quota_pct = otakulink_remaining_quota_pct(used_pct);
     if (status_label != NULL) {
@@ -727,20 +751,59 @@ static void render_agent(lv_obj_t *status_label, lv_obj_t *quota_bar,
                                     agent->needs_input ? lv_color_hex(0xFF453A)
                                                        : lv_color_hex(0xF5F7FA), 0);
     }
+    if (primary_quota_text != NULL) {
+        if (show_primary) {
+            double primary_remaining = otakulink_remaining_quota_pct(agent->primary_pct);
+            char text[24];
+            char reset[32];
+            snprintf(text, sizeof(text), "5H %.0f%%", primary_remaining >= 0 ? primary_remaining : 0);
+            format_reset(reset, sizeof(reset), agent->primary_reset_min);
+            lv_label_set_text(primary_quota_text, primary_remaining >= 0 ? text : "5H --");
+            lv_label_set_text(primary_reset_label, reset);
+            lv_bar_set_value(primary_quota_bar, primary_remaining >= 0 ? (int)primary_remaining : 0,
+                             LV_ANIM_OFF);
+            lv_obj_clear_flag(primary_quota_text, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(primary_reset_label, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(primary_quota_bar, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_pos(quota_text, 245, 157);
+            lv_obj_set_pos(quota_bar, 260, 184);
+            lv_obj_set_pos(reset_label, 245, 197);
+            lv_obj_set_style_text_font(quota_text, &lv_font_montserrat_20, 0);
+        } else {
+            lv_obj_add_flag(primary_quota_text, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(primary_reset_label, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(primary_quota_bar, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_pos(quota_text, 245, 116);
+            lv_obj_set_pos(quota_bar, 260, 158);
+            lv_obj_set_pos(reset_label, 245, 180);
+            lv_obj_set_style_text_font(quota_text, &lv_font_montserrat_28, 0);
+        }
+    }
     if (quota_bar != NULL) {
+        double weekly_used = show_primary ? agent->weekly_pct : used_pct;
+        quota_pct = otakulink_remaining_quota_pct(weekly_used);
         int value = quota_pct >= 0 ? (int)quota_pct : 0;
         lv_bar_set_value(quota_bar, value < 0 ? 0 : (value > 100 ? 100 : value), LV_ANIM_OFF);
     }
     if (quota_text != NULL) {
         char text[24];
-        snprintf(text, sizeof(text), tokens_label != NULL ? "%.0f%%" : "WEEK %.0f%%",
-                 quota_pct >= 0 ? quota_pct : 0);
+        const char *quota_label = primary_quota_text == NULL && agent->primary_pct >= 0
+                                      ? "5H" : "WEEK";
+        if (tokens_label != NULL) {
+            snprintf(text, sizeof(text), "%.0f%%", quota_pct >= 0 ? quota_pct : 0);
+        } else {
+            snprintf(text, sizeof(text), "%s %.0f%%", quota_label,
+                     quota_pct >= 0 ? quota_pct : 0);
+        }
         lv_label_set_text(quota_text, quota_pct >= 0 ? text
-                                                    : (tokens_label != NULL ? "--%" : "WEEK --"));
+                                                    : (tokens_label != NULL ? "--%"
+                                                                          : (quota_label[0] == '5' ? "5H --" : "WEEK --")));
     }
     if (reset_label != NULL) {
         char text[32];
-        format_reset(text, sizeof(text), agent->weekly_reset_min);
+        format_reset(text, sizeof(text), show_primary ? agent->weekly_reset_min
+                                                       : (agent->primary_pct >= 0
+                                                          ? agent->primary_reset_min : agent->weekly_reset_min));
         lv_label_set_text(reset_label, text);
     }
     if (tokens_label != NULL) {
@@ -822,9 +885,11 @@ static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms
     } else if (s_codex_image != NULL) {
         lv_img_set_src(s_codex_image, &s_codex_descriptor);
     }
-    render_agent(s_claude_status, s_claude_quota, s_claude_quota_text,
+    render_agent(s_claude_status, s_claude_primary_quota, s_claude_primary_quota_text,
+                 s_claude_primary_reset, s_claude_quota, s_claude_quota_text,
                  s_claude_reset, s_claude_tokens, &state->claude);
-    render_agent(s_codex_status, s_codex_quota, s_codex_quota_text,
+    render_agent(s_codex_status, s_codex_primary_quota, s_codex_primary_quota_text,
+                 s_codex_primary_reset, s_codex_quota, s_codex_quota_text,
                  s_codex_reset, s_codex_tokens, &state->codex);
 
     if (state->mode == OTAKULINK_MODE_NET && s_net_chart != NULL) {

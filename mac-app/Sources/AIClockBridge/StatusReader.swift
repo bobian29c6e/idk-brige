@@ -343,25 +343,28 @@ final class StatusService {
         return status
     }
 
+    static func aggregateCodexLifecycleStatuses(_ statuses: [String?]) -> String? {
+        if statuses.contains(where: { $0 == "working" }) { return "working" }
+        return statuses.contains(where: { $0 == "idle" }) ? "idle" : nil
+    }
+
     private func readLatestCodexLifecycleStatus() -> String? {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: codexDir)
-        var latestURL: URL?
-        var latestMtime: Date = .distantPast
+        let cutoff = Date().addingTimeInterval(-45)
+        var statuses: [String?] = []
         let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
         if let en = fm.enumerator(at: root, includingPropertiesForKeys: keys) {
             for case let url as URL in en where url.pathExtension == "jsonl" {
                 guard let values = try? url.resourceValues(forKeys: Set(keys)),
                       values.isRegularFile == true,
                       let mtime = values.contentModificationDate,
-                      mtime >= latestMtime else { continue }
-                latestMtime = mtime
-                latestURL = url
+                      mtime >= cutoff,
+                      let lines = Self.tailLines(url, maxBytes: 256 * 1024) else { continue }
+                statuses.append(Self.codexLifecycleStatus(lines: lines))
             }
         }
-        guard let latestURL,
-              let lines = Self.tailLines(latestURL, maxBytes: 256 * 1024) else { return nil }
-        return Self.codexLifecycleStatus(lines: lines)
+        return Self.aggregateCodexLifecycleStatuses(statuses)
     }
 
     private static func tailLines(_ url: URL, maxBytes: UInt64) -> [Substring]? {
@@ -433,15 +436,12 @@ final class StatusService {
         var tokensToday = 0
         var latestRateLimits: [String: Any]? = nil
         var latestRateLimitsTs: Double = 0
-        var latestLifecycleStatus: String?
-        var latestLifecycleMtime: TimeInterval = 0
+        var lifecycleStatuses: [String?] = []
 
         for (url, mtime) in activeFiles {
             guard let lines = readLines(url) else { continue }
-            if mtime >= latestLifecycleMtime,
-               let status = Self.codexLifecycleStatus(lines: lines) {
-                latestLifecycleMtime = mtime
-                latestLifecycleStatus = status
+            if now - mtime <= 45 {
+                lifecycleStatuses.append(Self.codexLifecycleStatus(lines: lines))
             }
             tokensToday += Self.codexTokenDelta(lines: lines, since: todayStart)
             for line in lines where line.contains("\"token_count\"") {
@@ -457,8 +457,8 @@ final class StatusService {
 
         var s = CodexStatus()
         s.tokensToday = tokensToday
-        if latestLifecycleMtime == lastMtime, let latestLifecycleStatus {
-            s.status = latestLifecycleStatus
+        if let lifecycleStatus = Self.aggregateCodexLifecycleStatuses(lifecycleStatuses) {
+            s.status = lifecycleStatus
         } else {
             s.status = statusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9)
         }

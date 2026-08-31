@@ -52,6 +52,11 @@ final class StatusServiceTests: XCTestCase {
         ]), "working")
     }
 
+    func testAnyWorkingCodexSessionKeepsAggregateStatusWorking() {
+        XCTAssertEqual(StatusService.aggregateCodexLifecycleStatuses(["idle", "working"]), "working")
+        XCTAssertEqual(StatusService.aggregateCodexLifecycleStatuses(["idle", nil]), "idle")
+    }
+
     func testCodexDailyTokensUsesTimestampDeltaAcrossMidnight() {
         func tokenLine(_ timestamp: String, _ total: Int) -> Substring {
             Substring("""

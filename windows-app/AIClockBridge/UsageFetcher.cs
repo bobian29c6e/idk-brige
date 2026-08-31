@@ -60,7 +60,7 @@ sealed class UsageFetcher
         if (x != null) _codex = x;
     }
 
-    public void StartAutoRefresh(int intervalSeconds = 120)
+    public void StartAutoRefresh(int intervalSeconds = 60)
     {
         _ui = System.Threading.SynchronizationContext.Current;
         Refresh();

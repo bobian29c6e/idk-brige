@@ -128,6 +128,9 @@ sealed class StatusService
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "projects");
     readonly string _codexDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "sessions");
+    readonly Func<(ClaudeStatus Claude, CodexStatus Codex)> _baseStatusLoader;
+    readonly Func<string> _codexLifecycleLoader;
+    readonly LatestFileTracker _codexLifecycleFiles;
 
     /// Real OAuth quota (5h/weekly windows) merged into snapshots when set;
     /// log-derived values remain the fallback for offline use.
@@ -225,29 +228,44 @@ sealed class StatusService
     const double WorkingThreshold = 20;        // log touched within this -> "working"
     const double IdleThreshold = 30 * 60;      // within this -> "idle", else "offline"
     const double CacheTTL = 5;
+    const double CodexLifecycleCacheTTL = 0.25;
+    const double CodexLifecycleFreshSeconds = 45;
 
     readonly object _lock = new();
     StatusSnapshot _cached;
     double _cachedAt;
+    bool _refreshInFlight;
+    string _liveCodexStatus;
+    double _codexLifecycleCheckedAt;
+    bool _codexLifecycleRefreshInFlight;
+
+    public StatusService(
+        Func<(ClaudeStatus Claude, CodexStatus Codex)> baseStatusLoader = null,
+        Func<string> codexLifecycleLoader = null)
+    {
+        _baseStatusLoader = baseStatusLoader;
+        _codexLifecycleLoader = codexLifecycleLoader;
+        _codexLifecycleFiles = new LatestFileTracker(_codexDir, "*.jsonl");
+    }
 
     static double Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
 
     public StatusSnapshot Snapshot()
     {
+        bool shouldRefresh;
+        bool shouldRefreshLifecycle;
+        Func<bool> playingProvider;
+        StatusSnapshot snap;
         lock (_lock)
         {
             var now = Now();
-            StatusSnapshot snap;
-            if (_cached != null && now - _cachedAt < CacheTTL)
-            {
-                snap = _cached.Clone();
-            }
-            else
-            {
-                snap = new StatusSnapshot(ReadClaude(), ReadCodex(), (long)now);
-                _cached = snap.Clone();
-                _cachedAt = now;
-            }
+            snap = _cached?.Clone()
+                ?? new StatusSnapshot(new ClaudeStatus(), new CodexStatus(), (long)now);
+            shouldRefresh = now - _cachedAt >= CacheTTL && !_refreshInFlight;
+            shouldRefreshLifecycle = now - _codexLifecycleCheckedAt >= CodexLifecycleCacheTTL
+                && !_codexLifecycleRefreshInFlight;
+            if (shouldRefresh) _refreshInFlight = true;
+            if (shouldRefreshLifecycle) _codexLifecycleRefreshInFlight = true;
             snap.Ts = (long)now;
 
             // overlays are cheap and applied on every call, so hook events and
@@ -271,12 +289,51 @@ sealed class StatusService
                     snap.Codex.WeeklyResetMin = xu.WeeklyResetMin;
                 }
             }
+            if (_liveCodexStatus != null) snap.Codex.Status = _liveCodexStatus;
             snap.Claude.Status = OverrideStatus(snap.Claude.Status, _claudeEvent, now);
             snap.Codex.Status = OverrideStatus(snap.Codex.Status, _codexEvent, now);
             snap.Claude.NeedsInput = NeedsInput(_claudeNeedsInputAt, now);
             snap.Codex.NeedsInput = NeedsInput(_codexNeedsInputAt, now);
-            snap.MusicPlaying = MusicPlayingProvider?.Invoke() ?? false;
-            return snap;
+            playingProvider = MusicPlayingProvider;
+        }
+        snap.MusicPlaying = playingProvider?.Invoke() ?? false;
+        if (shouldRefresh) _ = Task.Run(RefreshBaseStatus);
+        if (shouldRefreshLifecycle) _ = Task.Run(RefreshCodexLifecycleStatus);
+        return snap;
+    }
+
+    void RefreshBaseStatus()
+    {
+        try
+        {
+            var statuses = _baseStatusLoader?.Invoke() ?? (ReadClaude(), ReadCodex());
+            var now = Now();
+            lock (_lock)
+            {
+                _cached = new StatusSnapshot(statuses.Item1, statuses.Item2, (long)now);
+                _cachedAt = now;
+            }
+        }
+        finally
+        {
+            lock (_lock) _refreshInFlight = false;
+        }
+    }
+
+    void RefreshCodexLifecycleStatus()
+    {
+        try
+        {
+            var status = _codexLifecycleLoader?.Invoke() ?? ReadLatestCodexLifecycleStatus();
+            lock (_lock)
+            {
+                if (status != null) _liveCodexStatus = status;
+                _codexLifecycleCheckedAt = Now();
+            }
+        }
+        finally
+        {
+            lock (_lock) _codexLifecycleRefreshInFlight = false;
         }
     }
 
@@ -416,21 +473,52 @@ sealed class StatusService
 
     // MARK: - Codex
 
+    string ReadLatestCodexLifecycleStatus()
+    {
+        var statuses = _codexLifecycleFiles.RecentPaths(
+            TimeSpan.FromSeconds(CodexLifecycleFreshSeconds))
+            .Select(path => StatusParsing.CodexLifecycleStatus(ReadTailLines(path, 256 * 1024)));
+        return StatusParsing.AggregateCodexLifecycleStatuses(statuses);
+    }
+
+    static string[] ReadTailLines(string path, int maxBytes)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var start = Math.Max(0, stream.Length - maxBytes);
+            stream.Seek(start, SeekOrigin.Begin);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var lines = reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            return start > 0 && lines.Length > 0 ? lines[1..] : lines;
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
     CodexStatus ReadCodex()
     {
         var now = Now();
+        var todayStart = TodayStartEpoch();
         double lastMtime = 0;
+        var activeFiles = new List<(string Path, double Mtime)>();
 
-        // Whole-tree scan just for the freshest mtime (drives working/idle).
+        // Session files keep their original date directory across midnight, so
+        // select today's activity by mtime instead of relying on the path date.
         if (Directory.Exists(_codexDir))
         {
             try
             {
                 foreach (var file in Directory.EnumerateFiles(_codexDir, "*.jsonl", SearchOption.AllDirectories))
                 {
+                    _codexLifecycleFiles.Observe(file);
                     var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero)
                         .ToUnixTimeMilliseconds() / 1000.0;
                     if (mtime > lastMtime) lastMtime = mtime;
+                    if (mtime >= todayStart) activeFiles.Add((file, mtime));
                 }
             }
             catch
@@ -439,60 +527,55 @@ sealed class StatusService
             }
         }
 
-        // Tokens + rate limits only from today's day directory.
-        var today = DateTime.Today;
-        var dayDir = Path.Combine(_codexDir, $"{today.Year:D4}", $"{today.Month:D2}", $"{today.Day:D2}");
-
         var tokensToday = 0;
         JsonElement? latestRateLimits = null;
         JsonDocument latestRateLimitsDoc = null;
         double latestRateLimitsTs = 0;
+        var lifecycleStatuses = new List<string>();
 
-        if (Directory.Exists(dayDir))
+        foreach (var (file, mtime) in activeFiles)
         {
-            foreach (var file in Directory.EnumerateFiles(dayDir, "*.jsonl"))
+            var lines = ReadLines(file);
+            if (lines == null) continue;
+            var lifecycle = StatusParsing.CodexLifecycleStatus(lines);
+            if (lifecycle != null && now - mtime <= CodexLifecycleFreshSeconds)
             {
-                var lines = ReadLines(file);
-                if (lines == null) continue;
-                var sessionMaxTokens = 0;
-                foreach (var line in lines)
+                lifecycleStatuses.Add(lifecycle);
+            }
+            tokensToday += StatusParsing.CodexTokenDelta(lines, todayStart);
+            foreach (var line in lines)
+            {
+                if (!line.Contains("\"token_count\"")) continue;
+                JsonDocument doc;
+                try { doc = JsonDocument.Parse(line); } catch { continue; }
+                var root = doc.RootElement;
+                if (!TryProp(root, "payload", out var payload)
+                    || StringVal(payload, "type") != "token_count")
                 {
-                    if (!line.Contains("\"token_count\"")) continue;
-                    JsonDocument doc;
-                    try { doc = JsonDocument.Parse(line); } catch { continue; }
-                    var root = doc.RootElement;
-                    if (!TryProp(root, "payload", out var payload)
-                        || StringVal(payload, "type") != "token_count")
+                    doc.Dispose();
+                    continue;
+                }
+                if (TryProp(payload, "rate_limits", out var rl))
+                {
+                    var e = ParseIso(StringVal(root, "timestamp")) ?? 0;
+                    if (e >= latestRateLimitsTs)
                     {
-                        doc.Dispose();
+                        latestRateLimitsTs = e;
+                        latestRateLimitsDoc?.Dispose();
+                        latestRateLimitsDoc = doc;
+                        latestRateLimits = rl;
                         continue;
                     }
-                    if (TryProp(payload, "info", out var info)
-                        && TryProp(info, "total_token_usage", out var totalUsage))
-                    {
-                        var total = IntVal(totalUsage, "total_tokens");
-                        if (total > sessionMaxTokens) sessionMaxTokens = total;
-                    }
-                    if (TryProp(payload, "rate_limits", out var rl))
-                    {
-                        var e = ParseIso(StringVal(root, "timestamp")) ?? 0;
-                        if (e >= latestRateLimitsTs)
-                        {
-                            latestRateLimitsTs = e;
-                            latestRateLimitsDoc?.Dispose();
-                            latestRateLimitsDoc = doc; // keep doc alive for rl
-                            latestRateLimits = rl;
-                            continue;
-                        }
-                    }
-                    doc.Dispose();
                 }
-                tokensToday += sessionMaxTokens;
+                doc.Dispose();
             }
         }
 
         var s = new CodexStatus { TokensToday = tokensToday };
-        s.Status = StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9);
+        var aggregateLifecycle = StatusParsing.AggregateCodexLifecycleStatuses(lifecycleStatuses);
+        s.Status = aggregateLifecycle != null
+            ? aggregateLifecycle
+            : StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9);
         if (latestRateLimits.HasValue)
         {
             // Same window-length classification as UsageFetcher.FetchCodex:

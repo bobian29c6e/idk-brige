@@ -23,6 +23,8 @@ class DeviceInfo
     public int Brightness = 100;       // backlight 0-100 (0 = off)
     public bool ClaudeCustomSprite;
     public bool CodexCustomSprite;
+    public bool ClaudeFramesReady;
+    public bool CodexFramesReady;
     public int ClaudeW = 120, ClaudeH = 120;
     public int CodexW = 120, CodexH = 120;
 }
@@ -41,7 +43,10 @@ static class DeviceClient
     // per-request CancellationTokenSources carry the timeouts (5s info, 8s
     // posts, 30s sprite pull, 60s GIF upload+on-device decode), so the client
     // itself must not impose a shorter global one
-    static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
+    static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false })
+    {
+        Timeout = Timeout.InfiniteTimeSpan,
+    };
 
     public static string Host
     {
@@ -110,12 +115,14 @@ static class DeviceClient
             if (root.TryGetProperty("claude", out var claude))
             {
                 info.ClaudeCustomSprite = Bool(claude, "custom_sprite") || Bool(claude, "custom");
+                info.ClaudeFramesReady = Bool(claude, "frames_ready");
                 info.ClaudeW = Int(claude, "w", 120);
                 info.ClaudeH = Int(claude, "h", 120);
             }
             if (root.TryGetProperty("codex", out var codex))
             {
                 info.CodexCustomSprite = Bool(codex, "custom_sprite") || Bool(codex, "custom");
+                info.CodexFramesReady = Bool(codex, "frames_ready");
                 info.CodexW = Int(codex, "w", 120);
                 info.CodexH = Int(codex, "h", 120);
             }
@@ -147,6 +154,13 @@ static class DeviceClient
     /// and rescales the GIF on-board, then swaps the animation immediately.
     public static async Task UploadGif(byte[] gif, string slot)
     {
+        var frames = SpriteFramePackage.EncodeGif(gif)
+            ?? throw new DeviceException("无法生成设备桌宠帧包");
+        await UploadAnimation(gif, frames, slot);
+    }
+
+    public static async Task UploadAnimation(byte[] gif, byte[] frames, string slot)
+    {
         var url = Resolve($"sprite/{slot}");
         using var content = new MultipartFormDataContent($"aiclock-{Guid.NewGuid()}");
         var filePart = new ByteArrayContent(gif);
@@ -163,6 +177,24 @@ static class DeviceClient
             throw new DeviceException($"上传失败：{e.Message}");
         }
         using (resp) await ThrowUnlessOk(resp);
+        await UploadFramePackage(frames, slot);
+    }
+
+    public static async Task UploadFramePackage(byte[] frames, string slot)
+    {
+        using var content = new ByteArrayContent(frames);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        HttpResponseMessage response;
+        try
+        {
+            response = await Http.PostAsync(Resolve($"sprite/{slot}/frames"), content, cts.Token);
+        }
+        catch (Exception e)
+        {
+            throw new DeviceException($"上传设备帧失败：{e.Message}");
+        }
+        using (response) await ThrowUnlessOk(response);
     }
 
     /// POST /sprite/{claude|codex}/reset — back to the compiled-in animation.
@@ -186,6 +218,33 @@ static class DeviceClient
         }
         if (data.Length <= 1) throw new DeviceException("设备响应解析失败");
         return data;
+    }
+
+    static readonly HashSet<string> SpriteSyncInFlight = new();
+
+    public static async Task SyncMissingSpriteFrames(Func<StatusSnapshot> snapshotProvider)
+    {
+        DeviceInfo info;
+        try { info = await FetchInfo(); }
+        catch { return; }
+        CodexDesktopPetSyncCoordinator.Shared.Update(snapshotProvider(), info.CodexFramesReady);
+        if (!info.ClaudeCustomSprite || info.ClaudeFramesReady) return;
+        var key = $"{Host}|claude|{info.SpriteRev}";
+        lock (SpriteSyncInFlight)
+        {
+            if (!SpriteSyncInFlight.Add(key)) return;
+        }
+        try
+        {
+            var gif = await FetchSpriteGif("claude");
+            var frames = SpriteFramePackage.EncodeGif(gif);
+            if (frames != null) await UploadFramePackage(frames, "claude");
+        }
+        catch { }
+        finally
+        {
+            lock (SpriteSyncInFlight) SpriteSyncInFlight.Remove(key);
+        }
     }
 
     // MARK: - internals
