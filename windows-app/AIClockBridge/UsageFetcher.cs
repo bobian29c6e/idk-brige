@@ -79,24 +79,19 @@ sealed class UsageFetcher
 
         Task.Run(async () =>
         {
-            var claude = await FetchClaude();
             var codex = await FetchCodex();
-            ProviderUsage mergedClaude, mergedCodex;
+            ProviderUsage mergedCodex;
             lock (_lock)
             {
                 // Keep the last good numbers when a refresh only produced an
                 // error (network hiccup / 429) - stale quota beats no quota.
-                _claude = Merge(_claude, claude);
                 _codex = Merge(_codex, codex);
-                mergedClaude = _claude;
                 mergedCodex = _codex;
                 _fetching = false;
-                var backoff = claude.RateLimited ? RateLimitBackoff : MinFetchInterval;
+                var backoff = codex.RateLimited ? RateLimitBackoff : MinFetchInterval;
                 _nextAllowedFetch = DateTime.UtcNow + backoff;
             }
-            SaveCache(mergedClaude, ClaudeCacheKey);
             SaveCache(mergedCodex, CodexCacheKey);
-            if (claude.Error != null) Console.Error.WriteLine($"[usage] claude: {claude.Error}");
             if (codex.Error != null) Console.Error.WriteLine($"[usage] codex: {codex.Error}");
             if (_ui != null) _ui.Post(_ => OnUpdate?.Invoke(), null);
             else OnUpdate?.Invoke();
@@ -294,9 +289,8 @@ sealed class UsageFetcher
                 usage.Error = "Codex 用量响应解析失败";
                 return usage;
             }
-            // Codex dropped the 5h window (2026-07): primary_window now carries
-            // the weekly (604800s) limit and secondary_window is null. Classify
-            // each window by its advertised length instead of trusting the slot.
+            // Classify each window by its advertised length so both 5h+weekly
+            // and weekly-only accounts map correctly.
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
             foreach (var (slot, fallbackSec) in new[]
                      { ("primary_window", 5.0 * 3600), ("secondary_window", 7.0 * 86400) })

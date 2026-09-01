@@ -15,17 +15,14 @@ class DeviceInfo
     public string Ip = "";
     public string Ssid = "";
     public string Bridge = "";
-    public string Mode = "dual";
-    public string Effective = "dual";
+    public string Mode = "codex";
+    public string Effective = "codex";
     public string Showing = "";
     public int LastUpdateS = -1;       // seconds since the device last got /status data, -1 = never
     public int SpriteRev;              // bumped by the device on animation change
     public int Brightness = 100;       // backlight 0-100 (0 = off)
-    public bool ClaudeCustomSprite;
     public bool CodexCustomSprite;
-    public bool ClaudeFramesReady;
     public bool CodexFramesReady;
-    public int ClaudeW = 120, ClaudeH = 120;
     public int CodexW = 120, CodexH = 120;
 }
 
@@ -36,7 +33,7 @@ class DeviceException : Exception
 
 static class DeviceClient
 {
-    public static readonly string[] AllowedModes = { "claude", "codex", "dual", "net", "music" };
+    public static readonly string[] AllowedModes = { "codex", "net", "music" };
     const string HostKey = "device_host";
     const string LastSeenKey = "device_last_seen";
 
@@ -101,7 +98,7 @@ static class DeviceClient
                 Ip = Str(root, "ip"),
                 Ssid = Str(root, "ssid"),
                 Bridge = Str(root, "bridge"),
-                Mode = Str(root, "mode", "dual"),
+                Mode = Str(root, "mode", "codex"),
                 SpriteRev = Int(root, "sprite_rev"),
                 Brightness = Int(root, "brightness", 100),
                 Showing = Str(root, "showing"),
@@ -112,13 +109,6 @@ static class DeviceClient
             var lastUpdateMs = Long(root, "last_update_ms");
             info.LastUpdateS = lastUpdateMs > 0
                 ? (int)Math.Max(0, (uptimeMs - lastUpdateMs) / 1000) : -1;
-            if (root.TryGetProperty("claude", out var claude))
-            {
-                info.ClaudeCustomSprite = Bool(claude, "custom_sprite") || Bool(claude, "custom");
-                info.ClaudeFramesReady = Bool(claude, "frames_ready");
-                info.ClaudeW = Int(claude, "w", 120);
-                info.ClaudeH = Int(claude, "h", 120);
-            }
             if (root.TryGetProperty("codex", out var codex))
             {
                 info.CodexCustomSprite = Bool(codex, "custom_sprite") || Bool(codex, "custom");
@@ -134,7 +124,7 @@ static class DeviceClient
         }
     }
 
-    /// POST /api/display  mode=claude|codex|dual|net|music
+    /// POST /api/display  mode=codex|net|music
     public static Task SetDisplayMode(string mode)
     {
         if (!AllowedModes.Contains(mode))
@@ -150,7 +140,7 @@ static class DeviceClient
     public static Task SetBrightness(int level) =>
         PostForm("api/brightness", new() { ["level"] = level.ToString() });
 
-    /// POST /sprite/{claude|codex}  multipart GIF upload — the device decodes
+    /// POST /sprite/codex  multipart GIF upload — the device decodes
     /// and rescales the GIF on-board, then swaps the animation immediately.
     public static async Task UploadGif(byte[] gif, string slot)
     {
@@ -197,10 +187,10 @@ static class DeviceClient
         using (response) await ThrowUnlessOk(response);
     }
 
-    /// POST /sprite/{claude|codex}/reset — back to the compiled-in animation.
+    /// POST /sprite/codex/reset — back to the compiled-in animation.
     public static Task ResetSprite(string slot) => PostForm($"sprite/{slot}/reset", new());
 
-    /// GET /sprite/{claude|codex} — returns the active custom GIF. Built-in
+    /// GET /sprite/codex — returns the active custom GIF. Built-in
     /// sprites intentionally return 404; the desktop app then uses its bundled
     /// copy of the same default animation.
     public static async Task<byte[]> FetchSpriteGif(string slot)
@@ -228,23 +218,6 @@ static class DeviceClient
         try { info = await FetchInfo(); }
         catch { return; }
         CodexDesktopPetSyncCoordinator.Shared.Update(snapshotProvider(), info.CodexFramesReady);
-        if (!info.ClaudeCustomSprite || info.ClaudeFramesReady) return;
-        var key = $"{Host}|claude|{info.SpriteRev}";
-        lock (SpriteSyncInFlight)
-        {
-            if (!SpriteSyncInFlight.Add(key)) return;
-        }
-        try
-        {
-            var gif = await FetchSpriteGif("claude");
-            var frames = SpriteFramePackage.EncodeGif(gif);
-            if (frames != null) await UploadFramePackage(frames, "claude");
-        }
-        catch { }
-        finally
-        {
-            lock (SpriteSyncInFlight) SpriteSyncInFlight.Remove(key);
-        }
     }
 
     // MARK: - internals

@@ -29,7 +29,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let controlMenu = NSMenu()
     private let mirrorPopover: MirrorPopoverController
 
-    private let claudeUsageItem = NSMenuItem(title: "Claude …", action: nil, keyEquivalent: "")
     private let codexUsageItem = NSMenuItem(title: "Codex …", action: nil, keyEquivalent: "")
     private let deviceInfoItem = NSMenuItem(title: "设备：未设置", action: nil, keyEquivalent: "")
 
@@ -81,9 +80,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let menu = controlMenu
         menu.delegate = self
 
-        claudeUsageItem.isEnabled = false
         codexUsageItem.isEnabled = false
-        menu.addItem(claudeUsageItem)
         menu.addItem(codexUsageItem)
         menu.addItem(.separator())
 
@@ -125,7 +122,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func refreshUsageLines() {
-        claudeUsageItem.title = Self.usageLine(name: "Claude", u: usage.claude, weeklyLabel: "WEEK")
         codexUsageItem.title = Self.usageLine(name: "Codex", u: usage.codex, weeklyLabel: "WEEK")
     }
 
@@ -162,12 +158,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             guard let self = self else { return }
             switch result {
             case let .success(info):
-                let sprites = [info.claudeCustomSprite ? "C:自定义" : "C:默认",
-                               info.codexCustomSprite ? "X:自定义" : "X:默认"]
+                let sprites = [info.codexCustomSprite ? "X:自定义" : "X:默认"]
                 let showing = info.mode == "net" ? "网速"
                     : info.mode == "music" ? "音乐"
-                    : info.mode == "dual" ? "Claude + Codex"
-                    : info.mode == "claude" ? "Claude" : "Codex"
+                    : "Codex"
                 self.deviceInfoItem.title =
                     "设备：\(info.ip) · 正在显示 \(showing) · \(sprites.joined(separator: " "))"
             case .failure:

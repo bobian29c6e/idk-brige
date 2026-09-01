@@ -29,18 +29,14 @@ sealed class MirrorControl : Control
     const int LogicalWidth = 480;
     const int LogicalHeight = 272;
     const int NetColumns = 120;
-    static readonly Color ClaudeAccent = Color.FromArgb(230, 155, 108);
     static readonly Color CodexAccent = Color.FromArgb(105, 214, 165);
 
-    public string Mode = "dual";
+    public string Mode = "codex";
     public bool DeviceOnline;
     public bool Stale = true;
     public bool FlashOn;
-    public MirrorAgentState Claude = new();
     public MirrorAgentState Codex = new();
-    public List<Bitmap> ClaudeFrames = new();
     public List<Bitmap> CodexFrames = new();
-    public int ClaudeFrameIndex;
     public int CodexFrameIndex;
 
     public int NetCPU = -1;
@@ -122,11 +118,10 @@ sealed class MirrorControl : Control
 
         switch (Mode)
         {
-            case "claude": DrawAgent(g, true); break;
-            case "codex": DrawAgent(g, false); break;
+            case "codex": DrawAgent(g); break;
             case "net": DrawNet(g); break;
             case "music": DrawMusic(g); break;
-            default: DrawDual(g); break;
+            default: DrawAgent(g); break;
         }
 
         if (!DeviceOnline)
@@ -134,38 +129,22 @@ sealed class MirrorControl : Control
                 Color.FromArgb(255, 69, 58), StringAlignment.Center, FontStyle.Bold);
     }
 
-    void DrawDual(Graphics g)
+    void DrawAgent(Graphics g)
     {
-        DrawText(g, "CLAUDE", new RectangleF(18, 10, 204, 28), 20, ClaudeAccent, style: FontStyle.Bold);
-        DrawText(g, "CODEX", new RectangleF(258, 10, 204, 28), 20, CodexAccent, style: FontStyle.Bold);
-        DrawSprite(g, ClaudeFrames, ClaudeFrameIndex, new Rectangle(64, 43, 120, 120));
-        DrawSprite(g, CodexFrames, CodexFrameIndex, new Rectangle(300, 43, 120, 120));
-        DrawAgentStatus(g, Claude, 20, 169, 200);
-        DrawAgentStatus(g, Codex, 260, 169, 200);
-        DrawCompactQuotas(g, Claude, 30, ClaudeAccent);
-        DrawCompactQuotas(g, Codex, 270, CodexAccent);
-    }
-
-    void DrawAgent(Graphics g, bool isClaude)
-    {
-        var agent = isClaude ? Claude : Codex;
-        var accent = isClaude ? ClaudeAccent : CodexAccent;
-        var frames = isClaude ? ClaudeFrames : CodexFrames;
-        var frameIndex = isClaude ? ClaudeFrameIndex : CodexFrameIndex;
-        DrawText(g, isClaude ? "CLAUDE" : "CODEX", new RectangleF(245, 24, 210, 38),
-            28, accent, style: FontStyle.Bold);
-        DrawSprite(g, frames, frameIndex, new Rectangle(42, 56, 150, 150));
-        DrawAgentStatus(g, agent, 245, 72, 210, 20);
-        if (agent.PrimaryPct.HasValue)
+        DrawText(g, "CODEX", new RectangleF(245, 24, 210, 38),
+            28, CodexAccent, style: FontStyle.Bold);
+        DrawSprite(g, CodexFrames, CodexFrameIndex, new Rectangle(42, 56, 150, 150));
+        DrawAgentStatus(g, Codex, 245, 72, 210, 20);
+        if (Codex.PrimaryPct.HasValue)
         {
-            DrawQuotaRow(g, "5H", agent.PrimaryPct, agent.PrimaryResetMin, 245, 98, 210, accent);
-            DrawQuotaRow(g, "WEEK", agent.WeeklyPct, agent.WeeklyResetMin, 245, 157, 210, accent);
+            DrawQuotaRow(g, "5H", Codex.PrimaryPct, Codex.PrimaryResetMin, 245, 98, 210, CodexAccent);
+            DrawQuotaRow(g, "WEEK", Codex.WeeklyPct, Codex.WeeklyResetMin, 245, 157, 210, CodexAccent);
         }
         else
         {
-            DrawQuotaRow(g, "WEEK", agent.WeeklyPct, agent.WeeklyResetMin, 245, 108, 210, accent, true);
+            DrawQuotaRow(g, "WEEK", Codex.WeeklyPct, Codex.WeeklyResetMin, 245, 108, 210, CodexAccent, true);
         }
-        DrawText(g, $"TOKENS {Presentation.CompactTokenCount(agent.Tokens)}",
+        DrawText(g, $"TOKENS {Presentation.CompactTokenCount(Codex.Tokens)}",
             new RectangleF(245, 229, 210, 28), 20, Color.FromArgb(245, 247, 250),
             StringAlignment.Center, FontStyle.Bold);
     }
@@ -328,8 +307,8 @@ sealed class MirrorControl : Control
 
 sealed class MirrorForm : Form
 {
-    static readonly string[] Modes = { "claude", "codex", "dual", "net", "music" };
-    static readonly string[] ModeLabels = { "Claude", "Codex", "双角色", "网速", "音乐" };
+    static readonly string[] Modes = { "codex", "net", "music" };
+    static readonly string[] ModeLabels = { "Codex", "网速", "音乐" };
     readonly StatusService _service;
     readonly NetSpeedMonitor _netMonitor;
     readonly NowPlayingMonitor _nowPlaying;
@@ -512,16 +491,6 @@ sealed class MirrorForm : Form
         _mirror.Mode = info.Effective;
         if (enteredNet) _mirror.SetNetHistory(_netMonitor.History(240));
         var snapshot = _service.Snapshot();
-        _mirror.Claude = new MirrorAgentState
-        {
-            Status = snapshot.Claude.Status,
-            PrimaryPct = snapshot.Claude.FiveHourPct,
-            PrimaryResetMin = snapshot.Claude.FiveHourResetMin,
-            WeeklyPct = snapshot.Claude.SevenDayPct,
-            WeeklyResetMin = snapshot.Claude.SevenDayResetMin,
-            Tokens = snapshot.Claude.TokensToday,
-            NeedsInput = snapshot.Claude.NeedsInput,
-        };
         _mirror.Codex = new MirrorAgentState
         {
             Status = snapshot.Codex.Status,
@@ -550,8 +519,7 @@ sealed class MirrorForm : Form
 
     void EnsureSprites(DeviceInfo info)
     {
-        string[] slots = info.Effective == "dual" ? new[] { "claude", "codex" }
-            : info.Effective is "claude" or "codex" ? new[] { info.Effective } : Array.Empty<string>();
+        string[] slots = info.Effective == "codex" ? new[] { "codex" } : Array.Empty<string>();
         foreach (var slot in slots)
         {
             var snapshot = _service.Snapshot();
@@ -572,7 +540,7 @@ sealed class MirrorForm : Form
                     continue;
                 }
             }
-            var custom = slot == "claude" ? info.ClaudeCustomSprite : info.CodexCustomSprite;
+            var custom = info.CodexCustomSprite;
             if (_spriteCache.TryGetValue(slot, out var cached)
                 && cached.Revision == info.SpriteRev && cached.Custom == custom)
             {
@@ -614,8 +582,7 @@ sealed class MirrorForm : Form
 
     void ApplySprite(string slot, List<Bitmap> frames)
     {
-        if (slot == "claude") _mirror.ClaudeFrames = frames;
-        else _mirror.CodexFrames = frames;
+        _mirror.CodexFrames = frames;
         _mirror.Invalidate();
     }
 
@@ -662,16 +629,12 @@ sealed class MirrorForm : Form
     void Animate()
     {
         if (_lastInfo == null) return;
-        var needsInput = _lastInfo.Effective == "claude" ? _mirror.Claude.NeedsInput
-            : _lastInfo.Effective == "codex" ? _mirror.Codex.NeedsInput
-            : _lastInfo.Effective == "dual" && (_mirror.Claude.NeedsInput || _mirror.Codex.NeedsInput);
+        var needsInput = _lastInfo.Effective == "codex" && _mirror.Codex.NeedsInput;
         if (needsInput)
         {
             if (++_flashCounter >= 2) { _flashCounter = 0; _mirror.FlashOn = !_mirror.FlashOn; }
         }
         else _mirror.FlashOn = false;
-        _mirror.ClaudeFrameIndex = _mirror.Claude.Status == "working" && _mirror.ClaudeFrames.Count > 0
-            ? (_mirror.ClaudeFrameIndex + 1) % _mirror.ClaudeFrames.Count : 0;
         _mirror.CodexFrameIndex = _mirror.Codex.Status == "working" && _mirror.CodexFrames.Count > 0
             ? (_mirror.CodexFrameIndex + 1) % _mirror.CodexFrames.Count : 0;
         _mirror.Invalidate();

@@ -3,7 +3,7 @@ import AppKit
 // Entry point. Runs as an "accessory" app (menu-bar only, no Dock icon, no main
 // window) and starts the /status HTTP server that the ESP32-S3 display polls.
 // Headless smoke test for the petdex -> GIF -> device pipeline (same code the
-// pet picker window uses): AIClockBridge --test-pet <slug> <claude|codex> <host>
+// pet picker window uses): AIClockBridge --test-pet <slug> codex <host>
 if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--test-pet" {
     let slug = CommandLine.arguments[2]
     let slot = CommandLine.arguments[3]
@@ -77,8 +77,7 @@ let server = HTTPServer(port: port, routes: [
     "/music/cover.jpg": { nowPlaying.coverJPEG },
     "/music/text.rle": { nowPlaying.textRLE },
 ], postRoutes: [
-    // Claude Code / Codex hooks push lifecycle events here (see README §7):
-    // curl -d '{"agent":"claude","event":"PreToolUse"}' http://127.0.0.1:8765/event
+    // Codex hooks push lifecycle events here (see README §7).
     "/event": { body in
         if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
            let agent = obj["agent"] as? String, let event = obj["event"] as? String {

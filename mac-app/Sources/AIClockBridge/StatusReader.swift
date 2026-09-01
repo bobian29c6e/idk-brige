@@ -231,7 +231,7 @@ final class StatusService {
     }
 
     private func refreshBaseStatus() {
-        let statuses = baseStatusLoader?() ?? (readClaude(), readCodex())
+        let statuses = baseStatusLoader?() ?? (ClaudeStatus(), readCodex())
         let now = Date().timeIntervalSince1970
         lock.lock()
         cached = Snapshot(claude: statuses.0, codex: statuses.1, ts: Int(now))
@@ -499,17 +499,6 @@ extension Snapshot {
         let dict: [String: Any] = [
             "ts": ts,
             "music_playing": musicPlaying,
-            "claude": [
-                "status": claude.status,
-                "tokens_today": claude.tokensToday,
-                "session_min": claude.sessionMin,
-                "session_window_min": claude.sessionWindowMin,
-                "five_hour_pct": num(claude.fiveHourPct),
-                "five_hour_reset_min": num(claude.fiveHourResetMin),
-                "seven_day_pct": num(claude.sevenDayPct),
-                "seven_day_reset_min": num(claude.sevenDayResetMin),
-                "needs_input": claude.needsInput,
-            ],
             "codex": [
                 "status": codex.status,
                 "tokens_today": codex.tokensToday,

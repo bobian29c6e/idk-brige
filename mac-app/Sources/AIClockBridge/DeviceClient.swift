@@ -8,17 +8,14 @@ struct DeviceInfo {
     var ip = ""
     var ssid = ""
     var bridge = ""
-    var mode = "dual"
-    var effective = "dual"
+    var mode = "codex"
+    var effective = "codex"
     var showing = ""
     var lastUpdateS = -1    // seconds since the device last got /status data, -1 = never
     var spriteRev = 0       // bumped by the device on animation change
     var brightness = 100    // backlight 0-100 (0 = off)
-    var claudeCustomSprite = false
     var codexCustomSprite = false
-    var claudeFramesReady = false
     var codexFramesReady = false
-    var claudeW = 120, claudeH = 120
     var codexW = 120, codexH = 120
 
     static func parse(json obj: [String: Any]) throws -> DeviceInfo {
@@ -30,7 +27,7 @@ struct DeviceInfo {
         info.ip = obj["ip"] as? String ?? ""
         info.ssid = obj["ssid"] as? String ?? ""
         info.bridge = obj["bridge"] as? String ?? ""
-        info.mode = obj["mode"] as? String ?? "dual"
+        info.mode = obj["mode"] as? String ?? "codex"
         info.effective = obj["effective"] as? String ?? info.mode
         info.showing = obj["showing"] as? String ?? info.effective
         let uptimeMs = (obj["uptime_ms"] as? NSNumber)?.int64Value ?? 0
@@ -38,16 +35,10 @@ struct DeviceInfo {
         info.lastUpdateS = lastUpdateMs > 0 ? Int(max(0, uptimeMs - lastUpdateMs) / 1000) : -1
         info.spriteRev = (obj["sprite_rev"] as? NSNumber)?.intValue ?? 0
         info.brightness = (obj["brightness"] as? NSNumber)?.intValue ?? 100
-        let claude = obj["claude"] as? [String: Any]
         let codex = obj["codex"] as? [String: Any]
-        info.claudeCustomSprite = claude?["custom_sprite"] as? Bool
-            ?? claude?["custom"] as? Bool ?? false
         info.codexCustomSprite = codex?["custom_sprite"] as? Bool
             ?? codex?["custom"] as? Bool ?? false
-        info.claudeFramesReady = claude?["frames_ready"] as? Bool ?? false
         info.codexFramesReady = codex?["frames_ready"] as? Bool ?? false
-        info.claudeW = (claude?["w"] as? NSNumber)?.intValue ?? 120
-        info.claudeH = (claude?["h"] as? NSNumber)?.intValue ?? 120
         info.codexW = (codex?["w"] as? NSNumber)?.intValue ?? 120
         info.codexH = (codex?["h"] as? NSNumber)?.intValue ?? 120
         return info
@@ -55,7 +46,7 @@ struct DeviceInfo {
 }
 
 final class DeviceClient {
-    static let allowedModes = ["claude", "codex", "dual", "net", "music"]
+    static let allowedModes = ["codex", "net", "music"]
     static var lastSpriteRevision = 0
     private static let hostKey = "device_host"
     private static let lastSeenKey = "device_last_seen"
@@ -105,7 +96,7 @@ final class DeviceClient {
         }.resume()
     }
 
-    /// POST /api/display  mode=claude|codex|dual|net|music
+    /// POST /api/display  mode=codex|net|music
     static func setDisplayMode(_ mode: String, completion: @escaping (Error?) -> Void) {
         guard allowedModes.contains(mode) else {
             completion(NSError(domain: "DeviceClient", code: 3,
@@ -184,16 +175,12 @@ final class DeviceClient {
     static func syncMissingSpriteFrames(snapshotProvider: @escaping () -> Snapshot) {
         fetchInfo { result in
             guard case let .success(info) = result else { return }
-            let missing = [
-                ("claude", info.claudeCustomSprite && !info.claudeFramesReady),
-            ].filter(\.1).map(\.0)
             if codexFramesNeedSync(info) {
                 CodexDesktopPetSyncCoordinator.shared.update(
                     snapshot: snapshotProvider(),
                     deviceSpriteRevision: info.spriteRev,
                     deviceFramesReady: false)
             }
-            for slot in missing { syncExistingGif(slot: slot, revision: info.spriteRev) }
         }
     }
 
@@ -213,12 +200,12 @@ final class DeviceClient {
         }
     }
 
-    /// POST /sprite/{claude|codex}/reset — back to the compiled-in animation.
+    /// POST /sprite/codex/reset — back to the compiled-in animation.
     static func resetSprite(slot: String, completion: @escaping (Error?) -> Void) {
         postForm(path: "sprite/\(slot)/reset", fields: [:], completion: completion)
     }
 
-    /// GET /sprite/{claude|codex} — returns the active custom GIF. Built-in
+    /// GET /sprite/codex — returns the active custom GIF. Built-in
     /// sprites intentionally return 404; the desktop app then uses its bundled
     /// copy of the same default animation.
     static func fetchSpriteGif(slot: String, completion: @escaping (Result<Data, Error>) -> Void) {

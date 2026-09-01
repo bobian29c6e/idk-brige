@@ -19,13 +19,11 @@ final class PetAnimationCoordinator {
     }
 
     func update(_ snapshot: Snapshot) {
-        update(slot: "claude", status: snapshot.claude.status,
-               needsInput: snapshot.claude.needsInput)
         CodexDesktopPetSyncCoordinator.shared.update(snapshot: snapshot)
     }
 
     func selectionChanged(slot: String) {
-        guard slot != "codex" else { return }
+        guard slot == "codex" else { return }
         lock.lock()
         synced.removeValue(forKey: slot)
         lock.unlock()

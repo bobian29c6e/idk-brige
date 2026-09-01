@@ -10,9 +10,7 @@ typedef struct {
 } mode_entry_t;
 
 static const mode_entry_t MODES[] = {
-    {"claude", OTAKULINK_MODE_CLAUDE},
     {"codex", OTAKULINK_MODE_CODEX},
-    {"dual", OTAKULINK_MODE_DUAL},
     {"net", OTAKULINK_MODE_NET},
     {"music", OTAKULINK_MODE_MUSIC},
 };
@@ -39,7 +37,7 @@ const char *otakulink_display_mode_name(otakulink_display_mode_t mode)
             return MODES[i].name;
         }
     }
-    return "dual";
+    return "codex";
 }
 
 bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool has_update)

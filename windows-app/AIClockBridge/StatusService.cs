@@ -51,17 +51,6 @@ class StatusSnapshot
             w.WriteStartObject();
             w.WriteNumber("ts", Ts);
             w.WriteBoolean("music_playing", MusicPlaying);
-            w.WriteStartObject("claude");
-            w.WriteString("status", Claude.Status);
-            w.WriteNumber("tokens_today", Claude.TokensToday);
-            w.WriteNumber("session_min", Claude.SessionMin);
-            w.WriteNumber("session_window_min", Claude.SessionWindowMin);
-            WriteNullable(w, "five_hour_pct", Claude.FiveHourPct);
-            WriteNullable(w, "five_hour_reset_min", Claude.FiveHourResetMin);
-            WriteNullable(w, "seven_day_pct", Claude.SevenDayPct);
-            WriteNullable(w, "seven_day_reset_min", Claude.SevenDayResetMin);
-            w.WriteBoolean("needs_input", Claude.NeedsInput);
-            w.WriteEndObject();
             w.WriteStartObject("codex");
             w.WriteString("status", Codex.Status);
             w.WriteNumber("tokens_today", Codex.TokensToday);
@@ -306,7 +295,7 @@ sealed class StatusService
     {
         try
         {
-            var statuses = _baseStatusLoader?.Invoke() ?? (ReadClaude(), ReadCodex());
+            var statuses = _baseStatusLoader?.Invoke() ?? (new ClaudeStatus(), ReadCodex());
             var now = Now();
             lock (_lock)
             {

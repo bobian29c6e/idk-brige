@@ -31,9 +31,7 @@ typedef struct {
     uint32_t last_update_ms;
     bool has_update;
     uint32_t sprite_rev;
-    bool claude_custom;
     bool codex_custom;
-    otakulink_agent_state_t claude;
     otakulink_agent_state_t codex;
     int64_t net_rx_bps;
     int64_t net_tx_bps;
@@ -59,8 +57,7 @@ void otakulink_state_get_music_assets(otakulink_music_asset_state_t *out);
 esp_err_t otakulink_state_set_mode(otakulink_display_mode_t mode);
 esp_err_t otakulink_state_set_brightness(int brightness);
 esp_err_t otakulink_state_set_bridge(const char *host);
-void otakulink_state_update_agents(const otakulink_agent_state_t *claude,
-                                   const otakulink_agent_state_t *codex,
+void otakulink_state_update_agents(const otakulink_agent_state_t *codex,
                                    uint32_t now_ms);
 void otakulink_state_update_net(int64_t rx_bps, int64_t tx_bps, int cpu_pct, int mem_pct,
                                 int64_t seq, const int64_t *rx_samples,
@@ -70,7 +67,7 @@ void otakulink_state_update_music(const char *title, const char *artist,
                                   int elapsed, int duration, bool playing,
                                   bool has_artwork, int artwork_rev, int text_rev,
                                   uint32_t now_ms);
-void otakulink_state_set_custom_sprite(bool claude, bool custom);
+void otakulink_state_set_custom_sprite(bool custom);
 
 #ifdef __cplusplus
 }

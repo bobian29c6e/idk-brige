@@ -7,7 +7,7 @@ namespace AIClockBridge;
 // server that the ESP32-S3 display polls — the same endpoints and JSON shapes as
 // the Mac app, so the firmware can't tell which OS the bridge runs on.
 // Headless smoke test for the petdex -> GIF -> device pipeline (same code the
-// pet picker window uses): AIClockBridge --test-pet <slug> <claude|codex> <host>
+// pet picker window uses): AIClockBridge --test-pet <slug> codex <host>
 static class Program
 {
     const int Port = 8765;
@@ -62,8 +62,7 @@ static class Program
             },
             postRoutes: new()
             {
-                // Claude Code / Codex hooks push lifecycle events here (README §7):
-                // curl -d '{"agent":"claude","event":"PreToolUse"}' http://127.0.0.1:8765/event
+                // Codex hooks push lifecycle events here (README §7).
                 ["/event"] = body =>
                 {
                     try

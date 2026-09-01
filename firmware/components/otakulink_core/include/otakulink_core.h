@@ -25,9 +25,7 @@ extern "C" {
 #define OTAKULINK_WIFI_RETRY_LIMIT 8u
 
 typedef enum {
-    OTAKULINK_MODE_CLAUDE = 0,
-    OTAKULINK_MODE_CODEX,
-    OTAKULINK_MODE_DUAL,
+    OTAKULINK_MODE_CODEX = 0,
     OTAKULINK_MODE_NET,
     OTAKULINK_MODE_MUSIC,
 } otakulink_display_mode_t;

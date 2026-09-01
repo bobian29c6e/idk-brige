@@ -24,10 +24,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Assets\claude-logo.png" />
     <EmbeddedResource Include="Assets\codex-logo.png" />
     <EmbeddedResource Include="Assets\happy-mac.png" />
-    <EmbeddedResource Include="Assets\claude-default.gif" />
     <EmbeddedResource Include="Assets\codex-default.gif" />
   </ItemGroup>
 

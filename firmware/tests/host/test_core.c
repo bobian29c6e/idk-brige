@@ -10,14 +10,12 @@ _Static_assert(sizeof(otakulink_music_asset_state_t) <= 96,
 
 static void test_display_mode_rejects_removed_and_unknown_modes(void)
 {
-    otakulink_display_mode_t mode = OTAKULINK_MODE_DUAL;
+    otakulink_display_mode_t mode = OTAKULINK_MODE_CODEX;
 
-    assert(otakulink_display_mode_parse("claude", &mode));
-    assert(mode == OTAKULINK_MODE_CLAUDE);
     assert(otakulink_display_mode_parse("codex", &mode));
     assert(mode == OTAKULINK_MODE_CODEX);
-    assert(otakulink_display_mode_parse("dual", &mode));
-    assert(mode == OTAKULINK_MODE_DUAL);
+    assert(!otakulink_display_mode_parse("claude", &mode));
+    assert(!otakulink_display_mode_parse("dual", &mode));
     assert(otakulink_display_mode_parse("net", &mode));
     assert(mode == OTAKULINK_MODE_NET);
     assert(otakulink_display_mode_parse("music", &mode));
@@ -38,7 +36,7 @@ static void test_music_assets_prefetch_in_every_display_mode(void)
 {
     assert(otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_MUSIC,
                                             "192.168.1.110:8765"));
-    assert(otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_DUAL,
+    assert(otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_CODEX,
                                             "192.168.1.110:8765"));
     assert(!otakulink_music_prefetch_enabled(false, OTAKULINK_MODE_MUSIC,
                                              "192.168.1.110:8765"));
@@ -124,9 +122,9 @@ static void test_url_decode_accepts_standard_form_encoding(void)
     assert(otakulink_url_decode(host));
     assert(strcmp(host, "192.168.1.104:8765") == 0);
 
-    char text[] = "Claude+Codex%20Bridge";
+    char text[] = "Codex%20Bridge";
     assert(otakulink_url_decode(text));
-    assert(strcmp(text, "Claude Codex Bridge") == 0);
+    assert(strcmp(text, "Codex Bridge") == 0);
 
     char invalid_hex[] = "%GG";
     assert(!otakulink_url_decode(invalid_hex));

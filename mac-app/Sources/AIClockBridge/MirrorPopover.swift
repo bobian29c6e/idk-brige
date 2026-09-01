@@ -50,14 +50,11 @@ final class MirrorView: NSView {
     private static let height: CGFloat = 272
     private static let netColumns = 120
 
-    var mode = "dual"
+    var mode = "codex"
     var deviceOnline = false
     var stale = true
-    var claude = MirrorAgentState()
     var codex = MirrorAgentState()
-    var claudeFrames: [CGImage] = []
     var codexFrames: [CGImage] = []
-    var claudeFrameIndex = 0
     var codexFrameIndex = 0
 
     var netCPU = -1
@@ -110,11 +107,10 @@ final class MirrorView: NSView {
         NSRect(x: 0, y: 0, width: Self.width, height: Self.height).fill()
 
         switch mode {
-        case "claude": drawAgent(claude: true, ctx: ctx)
-        case "codex": drawAgent(claude: false, ctx: ctx)
+        case "codex": drawAgent(ctx)
         case "net": drawNet(ctx)
         case "music": drawMusic(ctx)
-        default: drawDual(ctx)
+        default: drawAgent(ctx)
         }
 
         if !deviceOnline {
@@ -124,41 +120,24 @@ final class MirrorView: NSView {
         ctx.restoreGState()
     }
 
-    private func drawDual(_ ctx: CGContext) {
-        drawText("CLAUDE", rect: NSRect(x: 18, y: 10, width: 204, height: 28),
-                 size: 20, color: NSColor(hex: 0xe69b6c), weight: .bold)
-        drawText("CODEX", rect: NSRect(x: 258, y: 10, width: 204, height: 28),
-                 size: 20, color: NSColor(hex: 0x69d6a5), weight: .bold)
-        drawSprite(claudeFrames, index: claudeFrameIndex,
-                   rect: CGRect(x: 64, y: 43, width: 120, height: 120), ctx: ctx)
-        drawSprite(codexFrames, index: codexFrameIndex,
-                   rect: CGRect(x: 300, y: 43, width: 120, height: 120), ctx: ctx)
-        drawAgentStatus(claude, x: 20, y: 169, width: 200)
-        drawAgentStatus(codex, x: 260, y: 169, width: 200)
-        drawCompactQuotas(claude, x: 30, color: NSColor(hex: 0xe69b6c))
-        drawCompactQuotas(codex, x: 270, color: NSColor(hex: 0x69d6a5))
-    }
-
-    private func drawAgent(claude isClaude: Bool, ctx: CGContext) {
-        let agent = isClaude ? claude : codex
-        let accent = NSColor(hex: isClaude ? 0xe69b6c : 0x69d6a5)
-        let frames = isClaude ? claudeFrames : codexFrames
-        let index = isClaude ? claudeFrameIndex : codexFrameIndex
-        drawText(isClaude ? "CLAUDE" : "CODEX",
+    private func drawAgent(_ ctx: CGContext) {
+        let accent = NSColor(hex: 0x69d6a5)
+        drawText("CODEX",
                  rect: NSRect(x: 245, y: 24, width: 210, height: 38),
                  size: 28, color: accent, weight: .bold)
-        drawSprite(frames, index: index, rect: CGRect(x: 42, y: 56, width: 150, height: 150), ctx: ctx)
-        drawAgentStatus(agent, x: 245, y: 72, width: 210, fontSize: 20)
-        if agent.primaryPct != nil {
-            drawQuotaRow("5H", usedPct: agent.primaryPct, resetMin: agent.primaryResetMin,
+        drawSprite(codexFrames, index: codexFrameIndex,
+                   rect: CGRect(x: 42, y: 56, width: 150, height: 150), ctx: ctx)
+        drawAgentStatus(codex, x: 245, y: 72, width: 210, fontSize: 20)
+        if codex.primaryPct != nil {
+            drawQuotaRow("5H", usedPct: codex.primaryPct, resetMin: codex.primaryResetMin,
                          x: 245, y: 98, width: 210, color: accent)
-            drawQuotaRow("WEEK", usedPct: agent.weeklyPct, resetMin: agent.weeklyResetMin,
+            drawQuotaRow("WEEK", usedPct: codex.weeklyPct, resetMin: codex.weeklyResetMin,
                          x: 245, y: 157, width: 210, color: accent)
         } else {
-            drawQuotaRow("WEEK", usedPct: agent.weeklyPct, resetMin: agent.weeklyResetMin,
+            drawQuotaRow("WEEK", usedPct: codex.weeklyPct, resetMin: codex.weeklyResetMin,
                          x: 245, y: 108, width: 210, color: accent, emphasized: true)
         }
-        drawText("TOKENS \(compactTokenCount(agent.tokens))",
+        drawText("TOKENS \(compactTokenCount(codex.tokens))",
                  rect: NSRect(x: 245, y: 229, width: 210, height: 28),
                  size: 20, color: NSColor(hex: 0xf5f7fa), alignment: .center, weight: .medium)
     }
@@ -336,7 +315,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
     private let mirror = MirrorView()
     private let modeControl = NSSegmentedControl(
-        labels: ["Claude", "Codex", "双角色", "网速", "音乐"],
+        labels: ["Codex", "网速", "音乐"],
         trackingMode: .selectOne, target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "连接设备中…")
     private let brightnessSlider = NSSlider(value: 100, minValue: 0, maxValue: 100,
@@ -465,7 +444,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
                 self.applyScene(info)
                 self.ensureSprites(info)
                 self.syncBrightness(info)
-                self.modeControl.selectedSegment = DeviceClient.allowedModes.firstIndex(of: info.mode) ?? 2
+                self.modeControl.selectedSegment = DeviceClient.allowedModes.firstIndex(of: info.mode) ?? 0
                 self.statusLabel.stringValue = "\(info.ip) · \(info.mode) · 数据 \(info.bridge)"
             }
         }
@@ -485,13 +464,6 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
             mirror.setNetHistory(history)
         }
         let snapshot = service.snapshot()
-        mirror.claude = MirrorAgentState(status: snapshot.claude.status,
-                                         primaryPct: snapshot.claude.fiveHourPct,
-                                         primaryResetMin: snapshot.claude.fiveHourResetMin,
-                                         weeklyPct: snapshot.claude.sevenDayPct,
-                                         weeklyResetMin: snapshot.claude.sevenDayResetMin,
-                                         tokens: snapshot.claude.tokensToday,
-                                         needsInput: snapshot.claude.needsInput)
         mirror.codex = MirrorAgentState(status: snapshot.codex.status,
                                         primaryPct: snapshot.codex.primaryPct,
                                         primaryResetMin: snapshot.codex.primaryResetMin,
@@ -513,14 +485,12 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private func ensureSprites(_ info: DeviceInfo) {
-        let slots: [String]
-        if info.effective == "dual" { slots = ["claude", "codex"] }
-        else if info.effective == "claude" || info.effective == "codex" { slots = [info.effective] }
-        else { return }
+        guard info.effective == "codex" else { return }
+        let slots = ["codex"]
         let snapshot = service.snapshot()
         for slot in slots {
-            let agentStatus = slot == "claude" ? snapshot.claude.status : snapshot.codex.status
-            let needsInput = slot == "claude" ? snapshot.claude.needsInput : snapshot.codex.needsInput
+            let agentStatus = snapshot.codex.status
+            let needsInput = snapshot.codex.needsInput
             let visualState = PetVisualState.resolve(status: agentStatus, needsInput: needsInput)
             if slot == "codex",
                let frames = CodexDesktopPetSyncCoordinator.shared.frames(snapshot: snapshot) {
@@ -545,7 +515,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
                 }
                 continue
             }
-            let custom = slot == "claude" ? info.claudeCustomSprite : info.codexCustomSprite
+            let custom = info.codexCustomSprite
             if let cached = spriteCache[slot], cached.revision == info.spriteRev,
                cached.custom == custom, cached.state == nil {
                 applySprite(cached.frames, slot: slot)
@@ -584,8 +554,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private func applySprite(_ frames: [CGImage], slot: String) {
-        if slot == "claude" { mirror.claudeFrames = frames }
-        else { mirror.codexFrames = frames }
+        mirror.codexFrames = frames
         mirror.needsDisplay = true
     }
 
@@ -603,9 +572,6 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
 
     private func animate() {
         guard lastInfo != nil else { return }
-        if !mirror.claudeFrames.isEmpty {
-            mirror.claudeFrameIndex = (mirror.claudeFrameIndex + 1) % mirror.claudeFrames.count
-        } else { mirror.claudeFrameIndex = 0 }
         if !mirror.codexFrames.isEmpty {
             mirror.codexFrameIndex = (mirror.codexFrameIndex + 1) % mirror.codexFrames.count
         } else { mirror.codexFrameIndex = 0 }
@@ -613,7 +579,8 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func modeChanged() {
-        let mode = DeviceClient.allowedModes[max(0, modeControl.selectedSegment)]
+        let index = min(max(0, modeControl.selectedSegment), DeviceClient.allowedModes.count - 1)
+        let mode = DeviceClient.allowedModes[index]
         DeviceClient.setDisplayMode(mode) { [weak self] _ in self?.tick() }
     }
 }

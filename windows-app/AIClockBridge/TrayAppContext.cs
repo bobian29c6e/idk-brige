@@ -16,7 +16,6 @@ sealed class TrayAppContext : ApplicationContext
     readonly MirrorForm _mirror;
     readonly ContextMenuStrip _menu = new();
 
-    readonly ToolStripMenuItem _claudeUsageItem = new("Claude …") { Enabled = false };
     readonly ToolStripMenuItem _codexUsageItem = new("Codex …") { Enabled = false };
     readonly ToolStripMenuItem _deviceInfoItem = new("设备：未设置") { Enabled = false };
 
@@ -65,7 +64,6 @@ sealed class TrayAppContext : ApplicationContext
 
     void BuildMenu()
     {
-        _menu.Items.Add(_claudeUsageItem);
         _menu.Items.Add(_codexUsageItem);
         _menu.Items.Add(new ToolStripSeparator());
 
@@ -94,7 +92,6 @@ sealed class TrayAppContext : ApplicationContext
 
     void RefreshUsageLines()
     {
-        _claudeUsageItem.Text = UsageLine("Claude", _usage.Claude, "WEEK");
         _codexUsageItem.Text = UsageLine("Codex", _usage.Codex, "WEEK");
     }
 
@@ -151,15 +148,10 @@ sealed class TrayAppContext : ApplicationContext
             }
             return;
         }
-        var sprites = new[]
-        {
-            info.ClaudeCustomSprite ? "C:自定义" : "C:默认",
-            info.CodexCustomSprite ? "X:自定义" : "X:默认",
-        };
+        var sprites = new[] { info.CodexCustomSprite ? "X:自定义" : "X:默认" };
         var showing = info.Mode == "net" ? "网速"
             : info.Mode == "music" ? "音乐"
-            : info.Mode == "dual" ? "Claude + Codex"
-            : info.Mode == "claude" ? "Claude" : "Codex";
+            : "Codex";
         _deviceInfoItem.Text =
             $"设备：{info.Ip} · 正在显示 {showing} · {string.Join(" ", sprites)}";
     }

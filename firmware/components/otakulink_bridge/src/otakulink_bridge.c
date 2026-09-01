@@ -217,33 +217,28 @@ static const char *json_string(const cJSON *object, const char *key, const char 
     return cJSON_IsString(item) && item->valuestring != NULL ? item->valuestring : fallback;
 }
 
-static void parse_agent(const cJSON *object, bool claude, otakulink_agent_state_t *agent)
+static void parse_agent(const cJSON *object, otakulink_agent_state_t *agent)
 {
     memset(agent, 0, sizeof(*agent));
     strlcpy(agent->status, json_string(object, "status", "offline"), sizeof(agent->status));
     agent->tokens_today = json_int(object, "tokens_today", 0);
     agent->session_min = json_int(object, "session_min", 0);
-    agent->primary_pct = json_double(object, claude ? "five_hour_pct" : "primary_pct", -1);
-    agent->primary_reset_min = json_int(object,
-                                        claude ? "five_hour_reset_min" : "primary_reset_min", -1);
-    agent->weekly_pct = json_double(object, claude ? "seven_day_pct" : "weekly_pct", -1);
-    agent->weekly_reset_min = json_int(object,
-                                       claude ? "seven_day_reset_min" : "weekly_reset_min", -1);
+    agent->primary_pct = json_double(object, "primary_pct", -1);
+    agent->primary_reset_min = json_int(object, "primary_reset_min", -1);
+    agent->weekly_pct = json_double(object, "weekly_pct", -1);
+    agent->weekly_reset_min = json_int(object, "weekly_reset_min", -1);
     agent->needs_input = json_bool(object, "needs_input");
 }
 
 static bool parse_status(const cJSON *root, uint32_t now_ms)
 {
-    const cJSON *claude_json = cJSON_GetObjectItemCaseSensitive(root, "claude");
     const cJSON *codex_json = cJSON_GetObjectItemCaseSensitive(root, "codex");
-    if (!cJSON_IsObject(claude_json) || !cJSON_IsObject(codex_json)) {
+    if (!cJSON_IsObject(codex_json)) {
         return false;
     }
-    otakulink_agent_state_t claude;
     otakulink_agent_state_t codex;
-    parse_agent(claude_json, true, &claude);
-    parse_agent(codex_json, false, &codex);
-    otakulink_state_update_agents(&claude, &codex, now_ms);
+    parse_agent(codex_json, &codex);
+    otakulink_state_update_agents(&codex, now_ms);
     return true;
 }
 
