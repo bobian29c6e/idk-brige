@@ -55,34 +55,6 @@ static void test_bridge_becomes_stale_only_after_ten_seconds(void)
     assert(!otakulink_bridge_is_stale(500, 0xFFFFFF00u, true));
 }
 
-static void test_bridge_poll_health_counts_failures_and_reports_recovery(void)
-{
-    otakulink_bridge_poll_health_t health = {0};
-
-    assert(otakulink_bridge_poll_record(&health, false) == 0);
-    assert(health.consecutive_failures == 1);
-    assert(otakulink_bridge_poll_record(&health, false) == 0);
-    assert(health.consecutive_failures == 2);
-    assert(otakulink_bridge_poll_record(&health, true) == 2);
-    assert(health.consecutive_failures == 0);
-    assert(otakulink_bridge_poll_record(&health, true) == 0);
-}
-
-static void test_bridge_setup_countdown_expires_after_one_minute(void)
-{
-    assert(otakulink_bridge_setup_seconds_remaining(1000, 1000) == 60);
-    assert(otakulink_bridge_setup_seconds_remaining(1000, 1501) == 60);
-    assert(otakulink_bridge_setup_seconds_remaining(1000, 2000) == 59);
-    assert(otakulink_bridge_setup_seconds_remaining(1000, 60999) == 1);
-    assert(otakulink_bridge_setup_seconds_remaining(1000, 61000) == 0);
-    assert(otakulink_bridge_setup_seconds_remaining(0xFFFFFF00u, 0x00000000u) == 60);
-}
-
-static void test_wifi_reconfiguration_allows_captive_portal_response_time(void)
-{
-    assert(OTAKULINK_WIFI_RECONFIGURE_DELAY_MS >= 1500u);
-}
-
 static void test_gif_validation_accepts_only_120_square_under_limit(void)
 {
     uint8_t valid[10] = {'G', 'I', 'F', '8', '9', 'a', 120, 0, 120, 0};
@@ -182,6 +154,22 @@ static void test_wifi_credentials_and_retry_policy(void)
     assert(!otakulink_wifi_should_provision(OTAKULINK_WIFI_RETRY_LIMIT - 1));
     assert(otakulink_wifi_should_provision(OTAKULINK_WIFI_RETRY_LIMIT));
     assert(otakulink_wifi_should_provision(OTAKULINK_WIFI_RETRY_LIMIT + 1));
+}
+
+static void test_wifi_provisioning_stops_old_retries_and_recovers_from_bad_credentials(void)
+{
+    assert(otakulink_wifi_disconnect_action(false, false, 1) ==
+           OTAKULINK_WIFI_ACTION_RETRY);
+    assert(otakulink_wifi_disconnect_action(false, false,
+                                            OTAKULINK_WIFI_RETRY_LIMIT) ==
+           OTAKULINK_WIFI_ACTION_START_SETUP);
+    assert(otakulink_wifi_disconnect_action(true, false, 1) ==
+           OTAKULINK_WIFI_ACTION_WAIT);
+    assert(otakulink_wifi_disconnect_action(true, true, 1) ==
+           OTAKULINK_WIFI_ACTION_RETRY);
+    assert(otakulink_wifi_disconnect_action(true, true,
+                                            OTAKULINK_WIFI_CREDENTIAL_RETRY_LIMIT) ==
+           OTAKULINK_WIFI_ACTION_START_SETUP);
 }
 
 static void test_captive_dns_reply_points_to_setup_page(void)
@@ -321,14 +309,12 @@ int main(void)
     test_music_assets_prefetch_in_every_display_mode();
     test_display_mode_rejects_removed_and_unknown_modes();
     test_bridge_becomes_stale_only_after_ten_seconds();
-    test_bridge_poll_health_counts_failures_and_reports_recovery();
-    test_bridge_setup_countdown_expires_after_one_minute();
-    test_wifi_reconfiguration_allows_captive_portal_response_time();
     test_gif_validation_accepts_only_120_square_under_limit();
     test_sprite_frame_package_validation();
     test_bridge_host_requires_ipv4_and_valid_port();
     test_url_decode_accepts_standard_form_encoding();
     test_wifi_credentials_and_retry_policy();
+    test_wifi_provisioning_stops_old_retries_and_recovers_from_bad_credentials();
     test_captive_dns_reply_points_to_setup_page();
     test_multipart_gif_extracts_only_the_file_payload();
     test_quota_display_prefers_primary_window();

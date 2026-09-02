@@ -397,10 +397,6 @@ static void bridge_task(void *argument)
 {
     (void)argument;
     char previous_bridge[64] = {0};
-    otakulink_bridge_poll_health_t health = {0};
-    uint32_t offline_since_ms = 0;
-    bool bridge_offline = false;
-    bool setup_started = false;
     while (true) {
         otakulink_network_info_t network;
         otakulink_network_get_info(&network);
@@ -417,46 +413,11 @@ static void bridge_task(void *argument)
         }
         if (strcmp(previous_bridge, state.bridge) != 0) {
             strlcpy(previous_bridge, state.bridge, sizeof(previous_bridge));
-            health.consecutive_failures = 0;
-            bridge_offline = false;
-            offline_since_ms = 0;
-            otakulink_display_set_bridge_setup_deadline(false, 0);
             ESP_LOGI(TAG, "开始轮询桌面桥接 http://%s", previous_bridge);
         }
 
-        uint32_t poll_ms = (uint32_t)(esp_timer_get_time() / 1000);
-        bool success = poll_snapshot(previous_bridge, state.mode, poll_ms);
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-        unsigned recovered_failures = otakulink_bridge_poll_record(&health, success);
-        if (success && recovered_failures > 0) {
-            ESP_LOGI(TAG, "桥接轮询已恢复，此前连续失败=%u", recovered_failures);
-        } else if (!success &&
-                   (health.consecutive_failures == 1 ||
-                    health.consecutive_failures % 5 == 0)) {
-            ESP_LOGW(TAG, "桥接轮询连续失败=%u", health.consecutive_failures);
-        }
-        if (success) {
-            bridge_offline = false;
-            offline_since_ms = 0;
-            otakulink_display_set_bridge_setup_deadline(false, 0);
-            if (setup_started && otakulink_network_stop_provisioning() == ESP_OK) {
-                setup_started = false;
-            }
-        } else if (!bridge_offline) {
-            bridge_offline = true;
-            offline_since_ms = now_ms;
-            otakulink_display_set_bridge_setup_deadline(
-                true, now_ms + OTAKULINK_BRIDGE_SETUP_DELAY_MS);
-        } else if (!setup_started &&
-                   otakulink_bridge_setup_seconds_remaining(offline_since_ms, now_ms) == 0) {
-            esp_err_t setup_err = otakulink_network_start_provisioning();
-            if (setup_err == ESP_OK) {
-                setup_started = true;
-                ESP_LOGW(TAG, "桥接离线已达 60 秒，配网热点已开启");
-            } else {
-                ESP_LOGW(TAG, "开启配网热点失败: %s", esp_err_to_name(setup_err));
-            }
-        }
+        poll_snapshot(previous_bridge, state.mode, now_ms);
         vTaskDelay(pdMS_TO_TICKS(otakulink_bridge_poll_delay_ms(state.mode)));
     }
 }

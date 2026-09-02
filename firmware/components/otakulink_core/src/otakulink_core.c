@@ -45,33 +45,6 @@ bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool ha
     return !has_update || (uint32_t)(now_ms - last_update_ms) > OTAKULINK_BRIDGE_STALE_MS;
 }
 
-unsigned otakulink_bridge_poll_record(otakulink_bridge_poll_health_t *health, bool success)
-{
-    if (health == NULL) {
-        return 0;
-    }
-    if (!success) {
-        if (health->consecutive_failures < UINT32_MAX) {
-            ++health->consecutive_failures;
-        }
-        return 0;
-    }
-
-    unsigned recovered_failures = health->consecutive_failures;
-    health->consecutive_failures = 0;
-    return recovered_failures;
-}
-
-uint32_t otakulink_bridge_setup_seconds_remaining(uint32_t offline_since_ms,
-                                                   uint32_t now_ms)
-{
-    uint32_t elapsed = now_ms - offline_since_ms;
-    if (elapsed >= OTAKULINK_BRIDGE_SETUP_DELAY_MS) {
-        return 0;
-    }
-    return (OTAKULINK_BRIDGE_SETUP_DELAY_MS - elapsed + 999u) / 1000u;
-}
-
 bool otakulink_bridge_host_valid(const char *host)
 {
     if (host == NULL || host[0] == '\0' || strspn(host, "0123456789.:") != strlen(host)) {
@@ -147,6 +120,23 @@ bool otakulink_wifi_credentials_valid(const char *ssid, const char *password)
 bool otakulink_wifi_should_provision(unsigned disconnect_count)
 {
     return disconnect_count >= OTAKULINK_WIFI_RETRY_LIMIT;
+}
+
+otakulink_wifi_action_t otakulink_wifi_disconnect_action(bool provisioning,
+                                                          bool applying_credentials,
+                                                          unsigned disconnect_count)
+{
+    if (provisioning) {
+        if (!applying_credentials) {
+            return OTAKULINK_WIFI_ACTION_WAIT;
+        }
+        return disconnect_count >= OTAKULINK_WIFI_CREDENTIAL_RETRY_LIMIT
+                   ? OTAKULINK_WIFI_ACTION_START_SETUP
+                   : OTAKULINK_WIFI_ACTION_RETRY;
+    }
+    return otakulink_wifi_should_provision(disconnect_count)
+               ? OTAKULINK_WIFI_ACTION_START_SETUP
+               : OTAKULINK_WIFI_ACTION_RETRY;
 }
 
 double otakulink_effective_quota_pct(double primary_pct, double weekly_pct)
