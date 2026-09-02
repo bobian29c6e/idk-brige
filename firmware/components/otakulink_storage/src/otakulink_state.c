@@ -114,6 +114,8 @@ void otakulink_state_get_music_assets(otakulink_music_asset_state_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     out->mode = s_state.mode;
     strlcpy(out->bridge, s_state.bridge, sizeof(out->bridge));
+    out->last_update_ms = s_state.last_update_ms;
+    out->has_update = s_state.has_update;
     out->has_artwork = s_state.music_has_artwork;
     out->artwork_rev = s_state.music_artwork_rev;
     out->text_rev = s_state.music_text_rev;

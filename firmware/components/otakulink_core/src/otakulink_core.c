@@ -45,6 +45,33 @@ bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool ha
     return !has_update || (uint32_t)(now_ms - last_update_ms) > OTAKULINK_BRIDGE_STALE_MS;
 }
 
+unsigned otakulink_bridge_poll_record(otakulink_bridge_poll_health_t *health, bool success)
+{
+    if (health == NULL) {
+        return 0;
+    }
+    if (!success) {
+        if (health->consecutive_failures < UINT32_MAX) {
+            ++health->consecutive_failures;
+        }
+        return 0;
+    }
+
+    unsigned recovered_failures = health->consecutive_failures;
+    health->consecutive_failures = 0;
+    return recovered_failures;
+}
+
+uint32_t otakulink_bridge_setup_seconds_remaining(uint32_t offline_since_ms,
+                                                   uint32_t now_ms)
+{
+    uint32_t elapsed = now_ms - offline_since_ms;
+    if (elapsed >= OTAKULINK_BRIDGE_SETUP_DELAY_MS) {
+        return 0;
+    }
+    return (OTAKULINK_BRIDGE_SETUP_DELAY_MS - elapsed + 999u) / 1000u;
+}
+
 bool otakulink_bridge_host_valid(const char *host)
 {
     if (host == NULL || host[0] == '\0' || strspn(host, "0123456789.:") != strlen(host)) {
@@ -143,11 +170,12 @@ uint32_t otakulink_bridge_poll_delay_ms(otakulink_display_mode_t mode)
     return mode == OTAKULINK_MODE_MUSIC ? 500u : 1000u;
 }
 
-bool otakulink_music_prefetch_enabled(bool connected, otakulink_display_mode_t mode,
-                                      const char *bridge)
+bool otakulink_music_prefetch_enabled(bool connected, const char *bridge,
+                                      uint32_t now_ms, uint32_t last_update_ms,
+                                      bool has_update)
 {
-    (void)mode;
-    return connected && bridge != NULL && bridge[0] != '\0';
+    return connected && bridge != NULL && bridge[0] != '\0' &&
+           !otakulink_bridge_is_stale(now_ms, last_update_ms, has_update);
 }
 
 bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,

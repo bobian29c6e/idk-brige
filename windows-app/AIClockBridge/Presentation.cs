@@ -17,6 +17,13 @@ public static class Presentation
             : null;
     }
 
+    public static string QuotaWindow(double? seconds)
+    {
+        if (!seconds.HasValue) return null;
+        if (seconds.Value >= 4 * 3600 && seconds.Value <= 6 * 3600) return "primary";
+        return seconds.Value >= 2 * 86400 ? "weekly" : null;
+    }
+
     public static string CodexQuotaLabel(double? primaryPct, double? weeklyPct)
     {
         return primaryPct.HasValue ? "5H" : weeklyPct.HasValue ? "WEEK" : "WEEK";

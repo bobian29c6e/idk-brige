@@ -88,14 +88,13 @@ let server = HTTPServer(port: port, routes: [
     },
 ])
 // Passive discovery: the clock polls us, so its source IP identifies it.
-// Remember it (for auto-pairing / DHCP-change self-healing) and adopt it
-// outright when no device is configured yet.
+// Remember and adopt it so DHCP address changes heal without manual pairing.
 server.onRequest = { path, ip in
     guard path == "/status" || path == "/net" || path == "/music" || path.hasPrefix("/snapshot"),
           ip != "127.0.0.1", ip != "::1", !ip.isEmpty else { return }
     DeviceClient.devicePollAt = Date()
     DeviceClient.lastSeenIP = ip
-    if DeviceClient.host.isEmpty { DeviceClient.host = ip }
+    if DeviceClient.host != ip { DeviceClient.host = ip }
 }
 // Active fallback for when the passive route can't fire at all (fresh /
 // erased device knows no bridge host, so it never polls anyone): if the

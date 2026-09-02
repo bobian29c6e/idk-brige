@@ -9,6 +9,9 @@ extern "C" {
 #endif
 
 #define OTAKULINK_BRIDGE_STALE_MS 10000u
+#define OTAKULINK_BRIDGE_SETUP_DELAY_MS 60000u
+#define OTAKULINK_HTTP_MAX_OPEN_SOCKETS 4u
+#define OTAKULINK_WIFI_RECONFIGURE_DELAY_MS 2000u
 #define OTAKULINK_GIF_MAX_BYTES (512u * 1024u)
 #define OTAKULINK_GIF_WIDTH 120u
 #define OTAKULINK_GIF_HEIGHT 120u
@@ -33,6 +36,8 @@ typedef enum {
 typedef struct {
     otakulink_display_mode_t mode;
     char bridge[64];
+    uint32_t last_update_ms;
+    bool has_update;
     bool has_artwork;
     int artwork_rev;
     int text_rev;
@@ -61,9 +66,16 @@ typedef struct {
     int16_t y2;
 } otakulink_rect_t;
 
+typedef struct {
+    unsigned consecutive_failures;
+} otakulink_bridge_poll_health_t;
+
 bool otakulink_display_mode_parse(const char *value, otakulink_display_mode_t *out);
 const char *otakulink_display_mode_name(otakulink_display_mode_t mode);
 bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool has_update);
+unsigned otakulink_bridge_poll_record(otakulink_bridge_poll_health_t *health, bool success);
+uint32_t otakulink_bridge_setup_seconds_remaining(uint32_t offline_since_ms,
+                                                   uint32_t now_ms);
 bool otakulink_bridge_host_valid(const char *host);
 bool otakulink_url_decode(char *value);
 bool otakulink_wifi_credentials_valid(const char *ssid, const char *password);
@@ -73,8 +85,9 @@ double otakulink_remaining_quota_pct(double used_pct);
 size_t otakulink_net_fresh_sample_count(int64_t previous_seq, int64_t current_seq,
                                         size_t tail_count);
 uint32_t otakulink_bridge_poll_delay_ms(otakulink_display_mode_t mode);
-bool otakulink_music_prefetch_enabled(bool connected, otakulink_display_mode_t mode,
-                                      const char *bridge);
+bool otakulink_music_prefetch_enabled(bool connected, const char *bridge,
+                                      uint32_t now_ms, uint32_t last_update_ms,
+                                      bool has_update);
 bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,
                             const otakulink_rect_t *area,
                             int16_t width, int16_t height);

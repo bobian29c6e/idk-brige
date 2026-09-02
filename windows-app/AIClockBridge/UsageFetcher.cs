@@ -107,7 +107,7 @@ sealed class UsageFetcher
         if (u.PrimaryPct == null && u.WeeklyPct == null) return;
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var dict = new Dictionary<string, double> { ["at"] = now };
-        if (u.PrimaryPct.HasValue) dict["pPct"] = u.PrimaryPct.Value;
+        if (u.PrimaryPct.HasValue) { dict["pPct"] = u.PrimaryPct.Value; dict["pConfirmed"] = 1; }
         if (u.PrimaryResetMin.HasValue) dict["pResetAt"] = now + u.PrimaryResetMin.Value * 60.0;
         if (u.WeeklyPct.HasValue) dict["wPct"] = u.WeeklyPct.Value;
         if (u.WeeklyResetMin.HasValue) dict["wResetAt"] = now + u.WeeklyResetMin.Value * 60.0;
@@ -127,7 +127,8 @@ sealed class UsageFetcher
             var at = dict.TryGetValue("at", out var a) ? a : 0;
             if (now - at >= CacheMaxAgeSec) return null;   // drop stale cache
             var u = new ProviderUsage();
-            if (dict.TryGetValue("pPct", out var pp)) u.PrimaryPct = pp;
+            if (dict.TryGetValue("pConfirmed", out var pc) && pc == 1
+                && dict.TryGetValue("pPct", out var pp)) u.PrimaryPct = pp;
             if (dict.TryGetValue("wPct", out var wp)) u.WeeklyPct = wp;
             if (u.PrimaryPct == null && u.WeeklyPct == null) return null;
             if (dict.TryGetValue("pResetAt", out var pr)) u.PrimaryResetMin = Math.Max(0, (int)((pr - now) / 60));
@@ -292,8 +293,7 @@ sealed class UsageFetcher
             // Classify each window by its advertised length so both 5h+weekly
             // and weekly-only accounts map correctly.
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
-            foreach (var (slot, fallbackSec) in new[]
-                     { ("primary_window", 5.0 * 3600), ("secondary_window", 7.0 * 86400) })
+            foreach (var slot in new[] { "primary_window", "secondary_window" })
             {
                 if (!rateLimit.TryGetProperty(slot, out var w)
                     || w.ValueKind != JsonValueKind.Object) continue;
@@ -301,8 +301,8 @@ sealed class UsageFetcher
                 int? resetMin = null;
                 var reset = NumberOrNull(w, "reset_at");
                 if (reset.HasValue) resetMin = Math.Max(0, (int)((reset.Value - now) / 60));
-                var windowSec = NumberOrNull(w, "limit_window_seconds") ?? fallbackSec;
-                if (windowSec >= 2 * 86400)
+                var window = Presentation.QuotaWindow(NumberOrNull(w, "limit_window_seconds"));
+                if (window == "weekly")
                 {
                     if (!usage.WeeklyPct.HasValue)
                     {
@@ -310,7 +310,7 @@ sealed class UsageFetcher
                         usage.WeeklyResetMin = resetMin;
                     }
                 }
-                else if (!usage.PrimaryPct.HasValue)
+                else if (window == "primary" && !usage.PrimaryPct.HasValue)
                 {
                     usage.PrimaryPct = pct;
                     usage.PrimaryResetMin = resetMin;

@@ -49,6 +49,9 @@ static bool s_canvas_dirty;
 static otakulink_rect_t s_canvas_dirty_area;
 static lv_obj_t *s_status_label;
 static lv_obj_t *s_detail_label;
+static lv_obj_t *s_bridge_setup_label;
+static bool s_bridge_setup_visible;
+static uint32_t s_bridge_setup_deadline_ms;
 static bool s_backlight_pwm_ready;
 static otakulink_display_mode_t s_rendered_mode = (otakulink_display_mode_t)-1;
 static lv_obj_t *s_codex_image;
@@ -386,6 +389,32 @@ static void reset_scene(void)
     s_music_duration_label = NULL;
     s_status_label = NULL;
     s_detail_label = NULL;
+    s_bridge_setup_label = NULL;
+}
+
+static void render_bridge_setup(uint32_t now_ms)
+{
+    if (!s_bridge_setup_visible) {
+        if (s_bridge_setup_label != NULL) {
+            lv_obj_add_flag(s_bridge_setup_label, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+    if (s_bridge_setup_label == NULL) {
+        s_bridge_setup_label = label(lv_scr_act(), "", &lv_font_montserrat_14,
+                                     lv_color_hex(0xFFB84D), 0, 4, 480);
+    }
+    int32_t remaining_ms = (int32_t)(s_bridge_setup_deadline_ms - now_ms);
+    char text[48];
+    if (remaining_ms > 0) {
+        snprintf(text, sizeof(text), "AI-Clock-Setup in %lds",
+                 (long)((remaining_ms + 999) / 1000));
+    } else {
+        snprintf(text, sizeof(text), "AI-Clock-Setup");
+    }
+    lv_label_set_text(s_bridge_setup_label, text);
+    lv_obj_clear_flag(s_bridge_setup_label, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_bridge_setup_label);
 }
 
 static void prepare_sprite_descriptors(unsigned frame)
@@ -847,7 +876,7 @@ static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms
         lv_label_set_text(s_music_duration_label,
                           otakulink_format_media_time(duration, sizeof(duration), state->music_duration));
     }
-
+    render_bridge_setup(now_ms);
 }
 
 static void scene_task(void *argument)
@@ -1079,6 +1108,17 @@ void otakulink_display_show_boot(const char *status, const char *detail)
         lv_label_set_text(s_detail_label, detail != NULL ? detail : "");
         xSemaphoreGiveRecursive(s_lvgl_lock);
     }
+}
+
+void otakulink_display_set_bridge_setup_deadline(bool visible, uint32_t deadline_ms)
+{
+    if (s_lvgl_lock == NULL ||
+        xSemaphoreTakeRecursive(s_lvgl_lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;
+    }
+    s_bridge_setup_visible = visible;
+    s_bridge_setup_deadline_ms = deadline_ms;
+    xSemaphoreGiveRecursive(s_lvgl_lock);
 }
 
 void otakulink_display_set_network(const char *ssid, const char *ip, int rssi)

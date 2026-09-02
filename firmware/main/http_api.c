@@ -382,20 +382,26 @@ static esp_err_t sprite_reset_handler(httpd_req_t *req)
     return send_ok(req);
 }
 
+static esp_err_t send_setup_page(httpd_req_t *req)
+{
+    static const char SETUP_PAGE[] =
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+        "<title>OtakuLink 配网</title><style>body{font:16px system-ui;max-width:520px;margin:36px auto;padding:0 20px;color:#18202a}"
+        "label{display:block;margin:18px 0 6px}input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #aab5c2;border-radius:6px}"
+        "button{margin-top:22px;padding:12px 18px;border:0;border-radius:6px;background:#1769e0;color:white;font-weight:600}</style>"
+        "<h1>OtakuLink 配网</h1><form method=post action=/api/wifi>"
+        "<label>Wi-Fi 名称</label><input name=ssid maxlength=32 required>"
+        "<label>Wi-Fi 密码</label><input name=password type=password maxlength=63>"
+        "<button type=submit>连接 Wi-Fi</button></form>";
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, SETUP_PAGE, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t root_handler(httpd_req_t *req)
 {
     if (otakulink_network_is_provisioning()) {
-        static const char SETUP_PAGE[] =
-            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-            "<title>OtakuLink 配网</title><style>body{font:16px system-ui;max-width:520px;margin:36px auto;padding:0 20px;color:#18202a}"
-            "label{display:block;margin:18px 0 6px}input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #aab5c2;border-radius:6px}"
-            "button{margin-top:22px;padding:12px 18px;border:0;border-radius:6px;background:#1769e0;color:white;font-weight:600}</style>"
-            "<h1>OtakuLink 配网</h1><form method=post action=/api/wifi>"
-            "<label>Wi-Fi 名称</label><input name=ssid maxlength=32 required>"
-            "<label>Wi-Fi 密码</label><input name=password type=password maxlength=63>"
-            "<button type=submit>连接 Wi-Fi</button></form>";
-        httpd_resp_set_type(req, "text/html; charset=utf-8");
-        return httpd_resp_send(req, SETUP_PAGE, HTTPD_RESP_USE_STRLEN);
+        return send_setup_page(req);
     }
     static const char PAGE[] =
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
@@ -421,16 +427,15 @@ static esp_err_t captive_redirect_handler(httpd_req_t *req)
     if (!otakulink_network_is_provisioning()) {
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
     }
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, NULL, 0);
+    ESP_LOGI(TAG, "收到配网门户探测 path=%s", req->uri);
+    return send_setup_page(req);
 }
 
 esp_err_t otakulink_http_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
+    config.max_open_sockets = OTAKULINK_HTTP_MAX_OPEN_SOCKETS;
     config.max_uri_handlers = 20;
     config.stack_size = 8192;
     config.uri_match_fn = httpd_uri_match_wildcard;

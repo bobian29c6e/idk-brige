@@ -28,4 +28,13 @@ public class PresentationTests
     {
         Assert.Null(Presentation.RemainingQuotaPercent(null));
     }
+
+    [Fact]
+    public void QuotaWindowRequiresExplicitDuration()
+    {
+        Assert.Null(Presentation.QuotaWindow(null));
+        Assert.Null(Presentation.QuotaWindow(24 * 3600));
+        Assert.Equal("primary", Presentation.QuotaWindow(5 * 3600));
+        Assert.Equal("weekly", Presentation.QuotaWindow(7 * 86400));
+    }
 }

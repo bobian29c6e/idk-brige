@@ -567,11 +567,10 @@ sealed class StatusService
             : StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9);
         if (latestRateLimits.HasValue)
         {
-            // Same window-length classification as UsageFetcher.FetchCodex:
-            // since Codex dropped the 5h limit (2026-07) its session logs put
-            // the weekly window in the "primary" slot, so sort by length.
+            // Local logs may supplement the weekly quota. A 5h quota is shown
+            // only when the official usage endpoint explicitly reports it.
             var rl = latestRateLimits.Value;
-            foreach (var (slot, fallbackMin) in new[] { ("primary", 300), ("secondary", 7 * 1440) })
+            foreach (var slot in new[] { "primary", "secondary" })
             {
                 if (!TryProp(rl, slot, out var w)) continue;
                 var pct = DoubleVal(w, "used_percent");
@@ -579,7 +578,8 @@ sealed class StatusService
                 int? resetMin = null;
                 var reset = DoubleVal(w, "resets_at");
                 if (reset.HasValue) resetMin = Math.Max(0, (int)((reset.Value - now) / 60));
-                if ((winMin ?? fallbackMin) >= 2 * 1440)
+                var window = Presentation.QuotaWindow(winMin * 60.0);
+                if (window == "weekly")
                 {
                     if (!s.WeeklyPct.HasValue)
                     {
@@ -587,12 +587,6 @@ sealed class StatusService
                         s.WeeklyWindowMin = winMin;
                         s.WeeklyResetMin = resetMin;
                     }
-                }
-                else if (!s.PrimaryPct.HasValue)
-                {
-                    s.PrimaryPct = pct;
-                    s.PrimaryWindowMin = winMin;
-                    s.PrimaryResetMin = resetMin;
                 }
             }
         }

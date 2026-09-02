@@ -34,13 +34,17 @@ static void test_music_mode_uses_fast_bridge_poll(void)
 
 static void test_music_assets_prefetch_in_every_display_mode(void)
 {
-    assert(otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_MUSIC,
-                                            "192.168.1.110:8765"));
-    assert(otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_CODEX,
-                                            "192.168.1.110:8765"));
-    assert(!otakulink_music_prefetch_enabled(false, OTAKULINK_MODE_MUSIC,
-                                             "192.168.1.110:8765"));
-    assert(!otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_MUSIC, ""));
+    assert(otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
+                                            20000, 10000, true));
+    assert(otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
+                                            20000, 19999, true));
+    assert(!otakulink_music_prefetch_enabled(false, "192.168.1.110:8765",
+                                             20000, 19999, true));
+    assert(!otakulink_music_prefetch_enabled(true, "", 20000, 19999, true));
+    assert(!otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
+                                             20001, 10000, true));
+    assert(!otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
+                                             20000, 10000, false));
 }
 
 static void test_bridge_becomes_stale_only_after_ten_seconds(void)
@@ -49,6 +53,34 @@ static void test_bridge_becomes_stale_only_after_ten_seconds(void)
     assert(otakulink_bridge_is_stale(20001, 10000, true));
     assert(otakulink_bridge_is_stale(1, 0, false));
     assert(!otakulink_bridge_is_stale(500, 0xFFFFFF00u, true));
+}
+
+static void test_bridge_poll_health_counts_failures_and_reports_recovery(void)
+{
+    otakulink_bridge_poll_health_t health = {0};
+
+    assert(otakulink_bridge_poll_record(&health, false) == 0);
+    assert(health.consecutive_failures == 1);
+    assert(otakulink_bridge_poll_record(&health, false) == 0);
+    assert(health.consecutive_failures == 2);
+    assert(otakulink_bridge_poll_record(&health, true) == 2);
+    assert(health.consecutive_failures == 0);
+    assert(otakulink_bridge_poll_record(&health, true) == 0);
+}
+
+static void test_bridge_setup_countdown_expires_after_one_minute(void)
+{
+    assert(otakulink_bridge_setup_seconds_remaining(1000, 1000) == 60);
+    assert(otakulink_bridge_setup_seconds_remaining(1000, 1501) == 60);
+    assert(otakulink_bridge_setup_seconds_remaining(1000, 2000) == 59);
+    assert(otakulink_bridge_setup_seconds_remaining(1000, 60999) == 1);
+    assert(otakulink_bridge_setup_seconds_remaining(1000, 61000) == 0);
+    assert(otakulink_bridge_setup_seconds_remaining(0xFFFFFF00u, 0x00000000u) == 60);
+}
+
+static void test_wifi_reconfiguration_allows_captive_portal_response_time(void)
+{
+    assert(OTAKULINK_WIFI_RECONFIGURE_DELAY_MS >= 1500u);
 }
 
 static void test_gif_validation_accepts_only_120_square_under_limit(void)
@@ -289,6 +321,9 @@ int main(void)
     test_music_assets_prefetch_in_every_display_mode();
     test_display_mode_rejects_removed_and_unknown_modes();
     test_bridge_becomes_stale_only_after_ten_seconds();
+    test_bridge_poll_health_counts_failures_and_reports_recovery();
+    test_bridge_setup_countdown_expires_after_one_minute();
+    test_wifi_reconfiguration_allows_captive_portal_response_time();
     test_gif_validation_accepts_only_120_square_under_limit();
     test_sprite_frame_package_validation();
     test_bridge_host_requires_ipv4_and_valid_port();

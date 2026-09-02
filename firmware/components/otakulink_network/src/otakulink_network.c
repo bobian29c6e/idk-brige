@@ -172,6 +172,18 @@ static void network_event(void *argument,
                           void *event_data)
 {
     (void)argument;
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STACONNECTED) {
+        const wifi_event_ap_staconnected_t *event = event_data;
+        ESP_LOGI(TAG, "手机已连接配网热点 aid=%u", event != NULL ? event->aid : 0);
+        return;
+    }
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+        const wifi_event_ap_stadisconnected_t *event = event_data;
+        ESP_LOGI(TAG, "手机已离开配网热点 aid=%u", event != NULL ? event->aid : 0);
+        return;
+    }
+
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         ESP_LOGI(TAG, "STA 已启动，正在连接 SSID=%s", s_info.ssid);
         esp_err_t err = esp_wifi_connect();
@@ -242,6 +254,36 @@ static void network_event(void *argument,
     }
 }
 
+esp_err_t otakulink_network_start_provisioning(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    bool already_started = s_info.provisioning;
+    taskEXIT_CRITICAL(&s_lock);
+    return already_started ? ESP_OK : configure_setup_ap(true);
+}
+
+esp_err_t otakulink_network_stop_provisioning(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    bool provisioning = s_info.provisioning;
+    bool connected = s_info.connected;
+    taskEXIT_CRITICAL(&s_lock);
+    if (!provisioning) {
+        return ESP_OK;
+    }
+    if (!connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) {
+        taskENTER_CRITICAL(&s_lock);
+        s_info.provisioning = false;
+        taskEXIT_CRITICAL(&s_lock);
+        ESP_LOGI(TAG, "桌面桥接已恢复，配网热点已关闭");
+    }
+    return err;
+}
+
 esp_err_t otakulink_network_start(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
@@ -308,7 +350,9 @@ bool otakulink_network_is_provisioning(void)
 static void reconfigure_task(void *argument)
 {
     (void)argument;
-    vTaskDelay(pdMS_TO_TICKS(300));
+    // Give captive-portal browsers time to receive and render the success page
+    // before AP+STA channel switching temporarily disconnects the phone.
+    vTaskDelay(pdMS_TO_TICKS(OTAKULINK_WIFI_RECONFIGURE_DELAY_MS));
 
     char ssid[sizeof(s_pending_ssid)];
     char password[sizeof(s_pending_password)];
