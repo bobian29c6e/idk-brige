@@ -231,7 +231,7 @@ final class StatusService {
     }
 
     private func refreshBaseStatus() {
-        let statuses = baseStatusLoader?() ?? (ClaudeStatus(), readCodex())
+        let statuses = baseStatusLoader?() ?? (readClaude(), readCodex())
         let now = Date().timeIntervalSince1970
         lock.lock()
         cached = Snapshot(claude: statuses.0, codex: statuses.1, ts: Int(now))
@@ -463,9 +463,10 @@ final class StatusService {
             s.status = statusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9)
         }
         if let rl = latestRateLimits {
-            // Local logs may supplement the weekly quota. A 5h quota is shown
-            // only when the official usage endpoint explicitly reports it.
-            for key in ["primary", "secondary"] {
+            // Same window-length classification as UsageFetcher.fetchCodex:
+            // since Codex dropped the 5h limit (2026-07) its session logs put
+            // the weekly window in the "primary" slot, so sort by length.
+            for (key, fallbackMin) in [("primary", 300), ("secondary", 7 * 1440)] {
                 guard let w = rl[key] as? [String: Any] else { continue }
                 let pct = (w["used_percent"] as? NSNumber)?.doubleValue
                 let winMin = (w["window_minutes"] as? NSNumber)?.intValue
@@ -473,13 +474,16 @@ final class StatusService {
                 if let reset = (w["resets_at"] as? NSNumber)?.doubleValue {
                     resetMin = max(0, Int((reset - now) / 60))
                 }
-                let window = UsageFetcher.quotaWindow(seconds: winMin.map { Double($0 * 60) })
-                if window == "weekly" {
+                if (winMin ?? fallbackMin) >= 2 * 1440 {
                     if s.weeklyPct == nil {
                         s.weeklyPct = pct
                         s.weeklyWindowMin = winMin
                         s.weeklyResetMin = resetMin
                     }
+                } else if s.primaryPct == nil {
+                    s.primaryPct = pct
+                    s.primaryWindowMin = winMin
+                    s.primaryResetMin = resetMin
                 }
             }
         }
@@ -495,6 +499,17 @@ extension Snapshot {
         let dict: [String: Any] = [
             "ts": ts,
             "music_playing": musicPlaying,
+            "claude": [
+                "status": claude.status,
+                "tokens_today": claude.tokensToday,
+                "session_min": claude.sessionMin,
+                "session_window_min": claude.sessionWindowMin,
+                "five_hour_pct": num(claude.fiveHourPct),
+                "five_hour_reset_min": num(claude.fiveHourResetMin),
+                "seven_day_pct": num(claude.sevenDayPct),
+                "seven_day_reset_min": num(claude.sevenDayResetMin),
+                "needs_input": claude.needsInput,
+            ],
             "codex": [
                 "status": codex.status,
                 "tokens_today": codex.tokensToday,

@@ -1,5 +1,6 @@
 #include "otakulink_display.h"
 
+#include "claude_sprite.h"
 #include "codex_sprite.h"
 #include "otakulink_core.h"
 #include "otakulink_sprite.h"
@@ -51,14 +52,23 @@ static lv_obj_t *s_status_label;
 static lv_obj_t *s_detail_label;
 static bool s_backlight_pwm_ready;
 static otakulink_display_mode_t s_rendered_mode = (otakulink_display_mode_t)-1;
+static lv_obj_t *s_claude_image;
 static lv_obj_t *s_codex_image;
+static lv_obj_t *s_claude_status;
 static lv_obj_t *s_codex_status;
+static lv_obj_t *s_claude_quota;
 static lv_obj_t *s_codex_quota;
+static lv_obj_t *s_claude_quota_text;
 static lv_obj_t *s_codex_quota_text;
+static lv_obj_t *s_claude_primary_quota;
 static lv_obj_t *s_codex_primary_quota;
+static lv_obj_t *s_claude_primary_quota_text;
 static lv_obj_t *s_codex_primary_quota_text;
+static lv_obj_t *s_claude_primary_reset;
 static lv_obj_t *s_codex_primary_reset;
+static lv_obj_t *s_claude_reset;
 static lv_obj_t *s_codex_reset;
+static lv_obj_t *s_claude_tokens;
 static lv_obj_t *s_codex_tokens;
 static lv_obj_t *s_net_down;
 static lv_obj_t *s_net_up;
@@ -82,11 +92,15 @@ static lv_obj_t *s_music_elapsed_label;
 static lv_obj_t *s_music_duration_label;
 static lv_obj_t *s_music_cover_image;
 static lv_obj_t *s_music_text_image;
+static lv_img_dsc_t s_claude_descriptor;
 static lv_img_dsc_t s_codex_descriptor;
+static lv_img_dsc_t s_custom_claude_descriptor;
 static lv_img_dsc_t s_custom_codex_descriptor;
 static lv_img_dsc_t s_music_cover_descriptor;
 static lv_img_dsc_t s_music_text_descriptor;
+static uint8_t *s_custom_claude_data;
 static uint8_t *s_custom_codex_data;
+static otakulink_sprite_frames_info_t s_custom_claude_info;
 static otakulink_sprite_frames_info_t s_custom_codex_info;
 static uint8_t *s_music_cover_data;
 static uint8_t *s_music_text_data;
@@ -362,14 +376,23 @@ static void reset_scene(void)
     lv_obj_clean(lv_scr_act());
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
     lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0);
+    s_claude_image = NULL;
     s_codex_image = NULL;
+    s_claude_status = NULL;
     s_codex_status = NULL;
+    s_claude_quota = NULL;
     s_codex_quota = NULL;
+    s_claude_quota_text = NULL;
     s_codex_quota_text = NULL;
+    s_claude_primary_quota = NULL;
     s_codex_primary_quota = NULL;
+    s_claude_primary_quota_text = NULL;
     s_codex_primary_quota_text = NULL;
+    s_claude_primary_reset = NULL;
     s_codex_primary_reset = NULL;
+    s_claude_reset = NULL;
     s_codex_reset = NULL;
+    s_claude_tokens = NULL;
     s_codex_tokens = NULL;
     s_net_down = NULL;
     s_net_up = NULL;
@@ -390,6 +413,13 @@ static void reset_scene(void)
 
 static void prepare_sprite_descriptors(unsigned frame)
 {
+    s_claude_descriptor.header.always_zero = 0;
+    s_claude_descriptor.header.w = CLAUDE_SPRITE_W;
+    s_claude_descriptor.header.h = CLAUDE_SPRITE_H;
+    s_claude_descriptor.header.cf = LV_IMG_CF_TRUE_COLOR;
+    s_claude_descriptor.data_size = CLAUDE_SPRITE_W * CLAUDE_SPRITE_H * sizeof(uint16_t);
+    s_claude_descriptor.data = (const uint8_t *)claude_sprite_frames[frame % CLAUDE_SPRITE_FRAMES];
+
     s_codex_descriptor.header.always_zero = 0;
     s_codex_descriptor.header.w = CODEX_SPRITE_W;
     s_codex_descriptor.header.h = CODEX_SPRITE_H;
@@ -398,14 +428,16 @@ static void prepare_sprite_descriptors(unsigned frame)
     s_codex_descriptor.data = (const uint8_t *)codex_sprite_frames[frame % CODEX_SPRITE_FRAMES];
 }
 
-static lv_obj_t *create_sprite(const lv_img_dsc_t *descriptor, int x, int y, int zoom)
+static lv_obj_t *create_sprite(bool claude, const lv_img_dsc_t *descriptor,
+                               int x, int y, int zoom)
 {
-    const lv_img_dsc_t *custom = &s_custom_codex_descriptor;
+    const lv_img_dsc_t *custom = claude ? &s_custom_claude_descriptor
+                                         : &s_custom_codex_descriptor;
     lv_obj_t *image;
     if (custom->data != NULL) {
         image = lv_img_create(lv_scr_act());
         lv_img_set_src(image, custom);
-        ESP_LOGI(TAG, "Codex 自定义 RGB565 动画对象已创建");
+        ESP_LOGI(TAG, "%s 自定义 RGB565 动画对象已创建", claude ? "Claude" : "Codex");
     } else {
         image = lv_img_create(lv_scr_act());
         lv_img_set_src(image, descriptor);
@@ -415,21 +447,23 @@ static lv_obj_t *create_sprite(const lv_img_dsc_t *descriptor, int x, int y, int
     return image;
 }
 
-static void load_custom_sprite(bool enabled, uint8_t **data, lv_img_dsc_t *descriptor,
+static void load_custom_sprite(bool claude, bool enabled,
+                               uint8_t **data, lv_img_dsc_t *descriptor,
                                otakulink_sprite_frames_info_t *info)
 {
     free(*data);
     *data = NULL;
     memset(descriptor, 0, sizeof(*descriptor));
     memset(info, 0, sizeof(*info));
-    if (!enabled || !otakulink_sprite_frames_exist()) {
+    if (!enabled || !otakulink_sprite_frames_exist(claude)) {
         if (enabled) {
-            ESP_LOGW(TAG, "Codex 自定义 GIF 尚未同步 RGB565 帧，暂用内置桌宠");
+            ESP_LOGW(TAG, "%s 自定义 GIF 尚未同步 RGB565 帧，暂用内置桌宠",
+                     claude ? "Claude" : "Codex");
         }
         return;
     }
 
-    FILE *file = fopen(otakulink_sprite_frames_path(), "rb");
+    FILE *file = fopen(otakulink_sprite_frames_path(claude), "rb");
     if (file == NULL || fseek(file, 0, SEEK_END) != 0) {
         if (file != NULL) {
             fclose(file);
@@ -462,15 +496,18 @@ static void load_custom_sprite(bool enabled, uint8_t **data, lv_img_dsc_t *descr
     descriptor->header.h = info->height;
     descriptor->data_size = (uint32_t)info->frame_bytes;
     descriptor->data = info->pixel_data;
-    ESP_LOGI(TAG, "Codex 自定义 RGB565 帧已载入 PSRAM frames=%u delay=%ums size=%ld",
-             info->frame_count,
+    ESP_LOGI(TAG, "%s 自定义 RGB565 帧已载入 PSRAM frames=%u delay=%ums size=%ld",
+             claude ? "Claude" : "Codex", info->frame_count,
              info->frame_delay_ms, file_size);
 }
 
 static void reload_custom_sprites(const otakulink_state_snapshot_t *state)
 {
     reset_scene();
-    load_custom_sprite(state->codex_custom,
+    load_custom_sprite(true, state->claude_custom,
+                       &s_custom_claude_data, &s_custom_claude_descriptor,
+                       &s_custom_claude_info);
+    load_custom_sprite(false, state->codex_custom,
                        &s_custom_codex_data, &s_custom_codex_descriptor,
                        &s_custom_codex_info);
     s_loaded_sprite_rev = state->sprite_rev;
@@ -503,27 +540,66 @@ static lv_obj_t *create_quota_bar(int x, int y, int width, lv_color_t color)
     return bar;
 }
 
-static void build_codex_page(void)
+static void build_dual_page(void)
 {
     reset_scene();
     prepare_sprite_descriptors(0);
-    lv_color_t accent = lv_color_hex(0x69D6A5);
-    label(lv_scr_act(), "CODEX", &lv_font_montserrat_28, accent, 245, 24, 210);
-    s_codex_image = create_sprite(&s_codex_descriptor, 38, 56, 320);
-    s_codex_status = label(lv_scr_act(), "offline", &lv_font_montserrat_20,
-                           lv_color_hex(0xF5F7FA), 245, 72, 210);
-    s_codex_quota_text = label(lv_scr_act(), "--%", &lv_font_montserrat_28,
-                               accent, 245, 116, 210);
-    s_codex_quota = create_quota_bar(260, 158, 180, accent);
-    s_codex_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
-                          lv_color_hex(0x8E99A7), 245, 180, 210);
-    s_codex_primary_quota_text = label(lv_scr_act(), "5H --", &lv_font_montserrat_20,
-                                       accent, 245, 98, 210);
-    s_codex_primary_quota = create_quota_bar(260, 125, 180, accent);
-    s_codex_primary_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
-                                  lv_color_hex(0x8E99A7), 245, 138, 210);
-    s_codex_tokens = label(lv_scr_act(), "TOKENS 0", &lv_font_montserrat_20,
-                           lv_color_hex(0xF5F7FA), 245, 229, 210);
+    label(lv_scr_act(), "CLAUDE", &lv_font_montserrat_20, lv_color_hex(0xE69B6C), 18, 10, 204);
+    label(lv_scr_act(), "CODEX", &lv_font_montserrat_20, lv_color_hex(0x69D6A5), 258, 10, 204);
+    s_claude_image = create_sprite(true, &s_claude_descriptor, 64, 43, 256);
+    s_codex_image = create_sprite(false, &s_codex_descriptor, 300, 43, 256);
+    s_claude_status = label(lv_scr_act(), "offline", &lv_font_montserrat_14,
+                            lv_color_hex(0xB8C0CC), 20, 169, 200);
+    s_codex_status = label(lv_scr_act(), "offline", &lv_font_montserrat_14,
+                           lv_color_hex(0xB8C0CC), 260, 169, 200);
+    s_claude_quota = create_quota_bar(30, 201, 180, lv_color_hex(0xE69B6C));
+    s_codex_quota = create_quota_bar(270, 201, 180, lv_color_hex(0x69D6A5));
+    s_claude_quota_text = label(lv_scr_act(), "WEEK --", &lv_font_montserrat_14,
+                                lv_color_hex(0x7F8A98), 30, 218, 180);
+    s_codex_quota_text = label(lv_scr_act(), "WEEK --", &lv_font_montserrat_14,
+                               lv_color_hex(0x7F8A98), 270, 218, 180);
+}
+
+static void build_agent_page(bool claude)
+{
+    reset_scene();
+    prepare_sprite_descriptors(0);
+    lv_color_t accent = lv_color_hex(claude ? 0xE69B6C : 0x69D6A5);
+    label(lv_scr_act(), claude ? "CLAUDE" : "CODEX", &lv_font_montserrat_28,
+          accent, 245, 24, 210);
+    if (claude) {
+        s_claude_image = create_sprite(true, &s_claude_descriptor, 42, 56, 320);
+        s_claude_status = label(lv_scr_act(), "offline", &lv_font_montserrat_20,
+                                lv_color_hex(0xF5F7FA), 245, 72, 210);
+        s_claude_quota_text = label(lv_scr_act(), "--%", &lv_font_montserrat_28,
+                                    accent, 245, 116, 210);
+        s_claude_quota = create_quota_bar(260, 158, 180, accent);
+        s_claude_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
+                               lv_color_hex(0x8E99A7), 245, 180, 210);
+        s_claude_primary_quota_text = label(lv_scr_act(), "5H --", &lv_font_montserrat_20,
+                                            accent, 245, 98, 210);
+        s_claude_primary_quota = create_quota_bar(260, 125, 180, accent);
+        s_claude_primary_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
+                                       lv_color_hex(0x8E99A7), 245, 138, 210);
+        s_claude_tokens = label(lv_scr_act(), "TOKENS 0", &lv_font_montserrat_20,
+                                lv_color_hex(0xF5F7FA), 245, 229, 210);
+    } else {
+        s_codex_image = create_sprite(false, &s_codex_descriptor, 38, 56, 320);
+        s_codex_status = label(lv_scr_act(), "offline", &lv_font_montserrat_20,
+                               lv_color_hex(0xF5F7FA), 245, 72, 210);
+        s_codex_quota_text = label(lv_scr_act(), "--%", &lv_font_montserrat_28,
+                                   accent, 245, 116, 210);
+        s_codex_quota = create_quota_bar(260, 158, 180, accent);
+        s_codex_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
+                              lv_color_hex(0x8E99A7), 245, 180, 210);
+        s_codex_primary_quota_text = label(lv_scr_act(), "5H --", &lv_font_montserrat_20,
+                                           accent, 245, 98, 210);
+        s_codex_primary_quota = create_quota_bar(260, 125, 180, accent);
+        s_codex_primary_reset = label(lv_scr_act(), "RESET --", &lv_font_montserrat_14,
+                                      lv_color_hex(0x8E99A7), 245, 138, 210);
+        s_codex_tokens = label(lv_scr_act(), "TOKENS 0", &lv_font_montserrat_20,
+                               lv_color_hex(0xF5F7FA), 245, 229, 210);
+    }
 }
 
 static void build_net_page(void)
@@ -622,12 +698,16 @@ static bool text_is_ascii(const char *text)
 
 static void build_page(otakulink_display_mode_t mode)
 {
-    if (mode == OTAKULINK_MODE_CODEX) {
-        build_codex_page();
+    if (mode == OTAKULINK_MODE_CLAUDE) {
+        build_agent_page(true);
+    } else if (mode == OTAKULINK_MODE_CODEX) {
+        build_agent_page(false);
     } else if (mode == OTAKULINK_MODE_NET) {
         build_net_page();
     } else if (mode == OTAKULINK_MODE_MUSIC) {
         build_music_page();
+    } else {
+        build_dual_page();
     }
     s_rendered_mode = mode;
 }
@@ -793,16 +873,24 @@ static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms
         build_page(state->mode);
     }
     prepare_sprite_descriptors(frame);
+    if (s_custom_claude_data != NULL) {
+        update_custom_sprite_frame(s_claude_image, &s_custom_claude_descriptor,
+                                   &s_custom_claude_info, now_ms);
+    } else if (s_claude_image != NULL) {
+        lv_img_set_src(s_claude_image, &s_claude_descriptor);
+    }
     if (s_custom_codex_data != NULL) {
         update_custom_sprite_frame(s_codex_image, &s_custom_codex_descriptor,
                                    &s_custom_codex_info, now_ms);
     } else if (s_codex_image != NULL) {
         lv_img_set_src(s_codex_image, &s_codex_descriptor);
     }
-    render_agent(s_codex_status, s_codex_primary_quota,
-                 s_codex_primary_quota_text, s_codex_primary_reset,
-                 s_codex_quota, s_codex_quota_text, s_codex_reset,
-                 s_codex_tokens, &state->codex);
+    render_agent(s_claude_status, s_claude_primary_quota, s_claude_primary_quota_text,
+                 s_claude_primary_reset, s_claude_quota, s_claude_quota_text,
+                 s_claude_reset, s_claude_tokens, &state->claude);
+    render_agent(s_codex_status, s_codex_primary_quota, s_codex_primary_quota_text,
+                 s_codex_primary_reset, s_codex_quota, s_codex_quota_text,
+                 s_codex_reset, s_codex_tokens, &state->codex);
 
     if (state->mode == OTAKULINK_MODE_NET && s_net_chart != NULL) {
         char down[32];
@@ -847,6 +935,7 @@ static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms
         lv_label_set_text(s_music_duration_label,
                           otakulink_format_media_time(duration, sizeof(duration), state->music_duration));
     }
+
 }
 
 static void scene_task(void *argument)

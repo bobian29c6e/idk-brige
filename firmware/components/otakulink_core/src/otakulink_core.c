@@ -10,7 +10,9 @@ typedef struct {
 } mode_entry_t;
 
 static const mode_entry_t MODES[] = {
+    {"claude", OTAKULINK_MODE_CLAUDE},
     {"codex", OTAKULINK_MODE_CODEX},
+    {"dual", OTAKULINK_MODE_DUAL},
     {"net", OTAKULINK_MODE_NET},
     {"music", OTAKULINK_MODE_MUSIC},
 };
@@ -37,7 +39,7 @@ const char *otakulink_display_mode_name(otakulink_display_mode_t mode)
             return MODES[i].name;
         }
     }
-    return "codex";
+    return "dual";
 }
 
 bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool has_update)
@@ -122,23 +124,6 @@ bool otakulink_wifi_should_provision(unsigned disconnect_count)
     return disconnect_count >= OTAKULINK_WIFI_RETRY_LIMIT;
 }
 
-otakulink_wifi_action_t otakulink_wifi_disconnect_action(bool provisioning,
-                                                          bool applying_credentials,
-                                                          unsigned disconnect_count)
-{
-    if (provisioning) {
-        if (!applying_credentials) {
-            return OTAKULINK_WIFI_ACTION_WAIT;
-        }
-        return disconnect_count >= OTAKULINK_WIFI_CREDENTIAL_RETRY_LIMIT
-                   ? OTAKULINK_WIFI_ACTION_START_SETUP
-                   : OTAKULINK_WIFI_ACTION_RETRY;
-    }
-    return otakulink_wifi_should_provision(disconnect_count)
-               ? OTAKULINK_WIFI_ACTION_START_SETUP
-               : OTAKULINK_WIFI_ACTION_RETRY;
-}
-
 double otakulink_effective_quota_pct(double primary_pct, double weekly_pct)
 {
     return primary_pct >= 0 ? primary_pct : weekly_pct;
@@ -160,12 +145,11 @@ uint32_t otakulink_bridge_poll_delay_ms(otakulink_display_mode_t mode)
     return mode == OTAKULINK_MODE_MUSIC ? 500u : 1000u;
 }
 
-bool otakulink_music_prefetch_enabled(bool connected, const char *bridge,
-                                      uint32_t now_ms, uint32_t last_update_ms,
-                                      bool has_update)
+bool otakulink_music_prefetch_enabled(bool connected, otakulink_display_mode_t mode,
+                                      const char *bridge)
 {
-    return connected && bridge != NULL && bridge[0] != '\0' &&
-           !otakulink_bridge_is_stale(now_ms, last_update_ms, has_update);
+    (void)mode;
+    return connected && bridge != NULL && bridge[0] != '\0';
 }
 
 bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,

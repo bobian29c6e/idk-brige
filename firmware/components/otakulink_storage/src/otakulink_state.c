@@ -57,13 +57,14 @@ esp_err_t otakulink_state_init(void)
         return ESP_ERR_NO_MEM;
     }
     memset(&s_state, 0, sizeof(s_state));
-    s_state.mode = OTAKULINK_MODE_CODEX;
+    s_state.mode = OTAKULINK_MODE_DUAL;
     s_state.brightness = 100;
     s_state.net_cpu_pct = -1;
     s_state.net_mem_pct = -1;
     s_state.net_seq = -1;
     s_state.music_artwork_rev = -1;
     s_state.music_text_rev = -1;
+    agent_defaults(&s_state.claude);
     agent_defaults(&s_state.codex);
 
     nvs_handle_t handle;
@@ -81,9 +82,6 @@ esp_err_t otakulink_state_init(void)
         otakulink_display_mode_t parsed;
         if (otakulink_display_mode_parse(mode, &parsed)) {
             s_state.mode = parsed;
-        } else if (strcmp(mode, "claude") == 0 || strcmp(mode, "dual") == 0) {
-            /* Old firmware stored two-agent modes. The replacement is Codex. */
-            s_state.mode = OTAKULINK_MODE_CODEX;
         }
     }
     uint8_t brightness;
@@ -114,8 +112,6 @@ void otakulink_state_get_music_assets(otakulink_music_asset_state_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     out->mode = s_state.mode;
     strlcpy(out->bridge, s_state.bridge, sizeof(out->bridge));
-    out->last_update_ms = s_state.last_update_ms;
-    out->has_update = s_state.has_update;
     out->has_artwork = s_state.music_has_artwork;
     out->artwork_rev = s_state.music_artwork_rev;
     out->text_rev = s_state.music_text_rev;
@@ -162,10 +158,14 @@ esp_err_t otakulink_state_set_bridge(const char *host)
     return err;
 }
 
-void otakulink_state_update_agents(const otakulink_agent_state_t *codex,
+void otakulink_state_update_agents(const otakulink_agent_state_t *claude,
+                                   const otakulink_agent_state_t *codex,
                                    uint32_t now_ms)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (claude != NULL) {
+        s_state.claude = *claude;
+    }
     if (codex != NULL) {
         s_state.codex = *codex;
     }
@@ -217,11 +217,15 @@ void otakulink_state_update_music(const char *title, const char *artist,
     xSemaphoreGive(s_lock);
 }
 
-void otakulink_state_set_custom_sprite(bool custom)
+void otakulink_state_set_custom_sprite(bool claude, bool custom)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool changed = s_state.codex_custom != custom;
-    s_state.codex_custom = custom;
+    bool changed = claude ? s_state.claude_custom != custom : s_state.codex_custom != custom;
+    if (claude) {
+        s_state.claude_custom = custom;
+    } else {
+        s_state.codex_custom = custom;
+    }
     if (changed || custom) {
         ++s_state.sprite_rev;
     }

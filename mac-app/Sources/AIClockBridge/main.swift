@@ -3,7 +3,7 @@ import AppKit
 // Entry point. Runs as an "accessory" app (menu-bar only, no Dock icon, no main
 // window) and starts the /status HTTP server that the ESP32-S3 display polls.
 // Headless smoke test for the petdex -> GIF -> device pipeline (same code the
-// pet picker window uses): AIClockBridge --test-pet <slug> codex <host>
+// pet picker window uses): AIClockBridge --test-pet <slug> <claude|codex> <host>
 if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--test-pet" {
     let slug = CommandLine.arguments[2]
     let slot = CommandLine.arguments[3]
@@ -77,7 +77,8 @@ let server = HTTPServer(port: port, routes: [
     "/music/cover.jpg": { nowPlaying.coverJPEG },
     "/music/text.rle": { nowPlaying.textRLE },
 ], postRoutes: [
-    // Codex hooks push lifecycle events here (see README §7).
+    // Claude Code / Codex hooks push lifecycle events here (see README §7):
+    // curl -d '{"agent":"claude","event":"PreToolUse"}' http://127.0.0.1:8765/event
     "/event": { body in
         if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
            let agent = obj["agent"] as? String, let event = obj["event"] as? String {
@@ -88,13 +89,14 @@ let server = HTTPServer(port: port, routes: [
     },
 ])
 // Passive discovery: the clock polls us, so its source IP identifies it.
-// Remember and adopt it so DHCP address changes heal without manual pairing.
+// Remember it (for auto-pairing / DHCP-change self-healing) and adopt it
+// outright when no device is configured yet.
 server.onRequest = { path, ip in
     guard path == "/status" || path == "/net" || path == "/music" || path.hasPrefix("/snapshot"),
           ip != "127.0.0.1", ip != "::1", !ip.isEmpty else { return }
     DeviceClient.devicePollAt = Date()
     DeviceClient.lastSeenIP = ip
-    if DeviceClient.host != ip { DeviceClient.host = ip }
+    if DeviceClient.host.isEmpty { DeviceClient.host = ip }
 }
 // Active fallback for when the passive route can't fire at all (fresh /
 // erased device knows no bridge host, so it never polls anyone): if the

@@ -73,7 +73,7 @@ final class StatusServiceTests: XCTestCase {
         XCTAssertEqual(StatusService.codexTokenDelta(lines: lines, since: start), 260)
     }
 
-    func testSnapshotJsonPublishesCodexQuotasWithoutClaude() throws {
+    func testSnapshotJsonKeepsWeeklyQuotaSeparateFromPrimary() throws {
         let snapshot = Snapshot(
             claude: ClaudeStatus(status: "working", tokensToday: 10, fiveHourPct: 91, fiveHourResetMin: 12,
                                  sevenDayPct: 42, sevenDayResetMin: 345, needsInput: false),
@@ -81,9 +81,12 @@ final class StatusServiceTests: XCTestCase {
                                weeklyPct: 33, weeklyResetMin: 456, needsInput: false),
             ts: 1)
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.jsonData()) as? [String: Any])
+        let claude = try XCTUnwrap(obj["claude"] as? [String: Any])
         let codex = try XCTUnwrap(obj["codex"] as? [String: Any])
 
-        XCTAssertNil(obj["claude"])
+        XCTAssertEqual(claude["five_hour_pct"] as? Double, 91)
+        XCTAssertEqual(claude["seven_day_pct"] as? Double, 42)
+        XCTAssertEqual(claude["seven_day_reset_min"] as? Int, 345)
         XCTAssertEqual(codex["primary_pct"] as? Double, 88)
         XCTAssertEqual(codex["weekly_pct"] as? Double, 33)
         XCTAssertEqual(codex["weekly_reset_min"] as? Int, 456)

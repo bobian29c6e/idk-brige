@@ -63,15 +63,20 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "last_update_ms", state->last_update_ms);
     cJSON_AddNumberToObject(root, "uptime_ms", esp_timer_get_time() / 1000);
     cJSON_AddNumberToObject(root, "rssi", network.rssi);
-    cJSON_AddNumberToObject(root, "wifi_disconnect_reason", network.last_disconnect_reason);
     cJSON_AddBoolToObject(root, "wifi_connected", network.connected);
     cJSON_AddBoolToObject(root, "provisioning", network.provisioning);
     cJSON_AddNumberToObject(root, "sprite_rev", state->sprite_rev);
 
+    cJSON *claude = cJSON_AddObjectToObject(root, "claude");
+    cJSON_AddBoolToObject(claude, "custom", state->claude_custom);
+    cJSON_AddBoolToObject(claude, "custom_sprite", state->claude_custom);
+    cJSON_AddBoolToObject(claude, "frames_ready", otakulink_sprite_frames_exist(true));
+    cJSON_AddNumberToObject(claude, "w", OTAKULINK_GIF_WIDTH);
+    cJSON_AddNumberToObject(claude, "h", OTAKULINK_GIF_HEIGHT);
     cJSON *codex = cJSON_AddObjectToObject(root, "codex");
     cJSON_AddBoolToObject(codex, "custom", state->codex_custom);
     cJSON_AddBoolToObject(codex, "custom_sprite", state->codex_custom);
-    cJSON_AddBoolToObject(codex, "frames_ready", otakulink_sprite_frames_exist());
+    cJSON_AddBoolToObject(codex, "frames_ready", otakulink_sprite_frames_exist(false));
     cJSON_AddNumberToObject(codex, "w", OTAKULINK_GIF_WIDTH);
     cJSON_AddNumberToObject(codex, "h", OTAKULINK_GIF_HEIGHT);
 
@@ -146,7 +151,7 @@ static esp_err_t display_handler(httpd_req_t *req)
     if (read_form_value(req, "mode", value, sizeof(value)) != ESP_OK ||
         !otakulink_display_mode_parse(value, &mode)) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                                   "mode must be codex, net or music");
+                                   "mode must be claude, codex, dual, net or music");
     }
     ESP_RETURN_ON_ERROR(otakulink_state_set_mode(mode), TAG, "保存显示模式失败");
     ESP_LOGI(TAG, "显示模式已设置为 %s", value);
@@ -212,41 +217,6 @@ static esp_err_t wifi_handler(httpd_req_t *req)
     return httpd_resp_send(req, PAGE, HTTPD_RESP_USE_STRLEN);
 }
 
-static esp_err_t wifi_scan_handler(httpd_req_t *req)
-{
-    otakulink_wifi_network_t networks[16];
-    size_t count = 0;
-    esp_err_t err = otakulink_network_scan(networks, 16, &count);
-    if (err != ESP_OK) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                                   "Wi-Fi scan failed");
-    }
-    cJSON *root = cJSON_CreateArray();
-    if (root == NULL) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                                   "Out of memory");
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (networks[i].ssid[0] == '\0') {
-            continue;
-        }
-        bool duplicate = false;
-        for (size_t j = 0; j < i; ++j) {
-            if (strcmp(networks[i].ssid, networks[j].ssid) == 0) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (!duplicate) {
-            cJSON *network = cJSON_CreateObject();
-            cJSON_AddStringToObject(network, "ssid", networks[i].ssid);
-            cJSON_AddNumberToObject(network, "rssi", networks[i].rssi);
-            cJSON_AddItemToArray(root, network);
-        }
-    }
-    return send_json(req, root);
-}
-
 static void restart_task(void *argument)
 {
     (void)argument;
@@ -293,6 +263,7 @@ static bool request_boundary(httpd_req_t *req, char *out, size_t out_size)
 
 static esp_err_t sprite_upload_handler(httpd_req_t *req)
 {
+    bool claude = req->user_ctx != NULL;
     if (req->content_len <= 0 || req->content_len > OTAKULINK_GIF_MAX_BYTES + 2048) {
         httpd_resp_set_status(req, "413 Payload Too Large");
         return httpd_resp_sendstr(req, "GIF must be 512KB or smaller");
@@ -334,7 +305,7 @@ static esp_err_t sprite_upload_handler(httpd_req_t *req)
                                   : "invalid GIF file";
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, message);
     }
-    esp_err_t err = otakulink_sprite_save(gif, gif_size);
+    esp_err_t err = otakulink_sprite_save(claude, gif, gif_size);
     free(body);
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -345,7 +316,8 @@ static esp_err_t sprite_upload_handler(httpd_req_t *req)
 
 static esp_err_t sprite_download_handler(httpd_req_t *req)
 {
-    const char *path = otakulink_sprite_path();
+    bool claude = req->user_ctx != NULL;
+    const char *path = otakulink_sprite_path(claude);
     FILE *file = fopen(path, "rb");
     if (file == NULL) {
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "custom sprite not found");
@@ -377,6 +349,7 @@ static esp_err_t sprite_download_handler(httpd_req_t *req)
 
 static esp_err_t sprite_frames_upload_handler(httpd_req_t *req)
 {
+    bool claude = req->user_ctx != NULL;
     if (req->content_len < OTAKULINK_SPRITE_HEADER_SIZE ||
         req->content_len > OTAKULINK_SPRITE_MAX_BYTES) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid sprite frame package size");
@@ -400,7 +373,7 @@ static esp_err_t sprite_frames_upload_handler(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                    "invalid RGB565 sprite frame package");
     }
-    esp_err_t err = otakulink_sprite_frames_save(body, received);
+    esp_err_t err = otakulink_sprite_frames_save(claude, body, received);
     free(body);
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -411,7 +384,8 @@ static esp_err_t sprite_frames_upload_handler(httpd_req_t *req)
 
 static esp_err_t sprite_reset_handler(httpd_req_t *req)
 {
-    if (otakulink_sprite_reset() != ESP_OK) {
+    bool claude = req->user_ctx != NULL;
+    if (otakulink_sprite_reset(claude) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                    "failed to reset sprite");
     }
@@ -425,14 +399,11 @@ static esp_err_t root_handler(httpd_req_t *req)
             "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             "<title>OtakuLink 配网</title><style>body{font:16px system-ui;max-width:520px;margin:36px auto;padding:0 20px;color:#18202a}"
             "label{display:block;margin:18px 0 6px}input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #aab5c2;border-radius:6px}"
-            "button{margin-top:22px;padding:12px 18px;border:0;border-radius:6px;background:#1769e0;color:white;font-weight:600}"
-            "#status{color:#b42318}</style>"
+            "button{margin-top:22px;padding:12px 18px;border:0;border-radius:6px;background:#1769e0;color:white;font-weight:600}</style>"
             "<h1>OtakuLink 配网</h1><form method=post action=/api/wifi>"
-            "<label>Wi-Fi 名称</label><input name=ssid list=networks maxlength=32 required>"
-            "<datalist id=networks></datalist>"
-            "<label>Wi-Fi 密码</label><input name=password type=text maxlength=63>"
-            "<button type=submit>连接 Wi-Fi</button></form><p id=status>正在搜索附近网络...</p>"
-            "<script>const l=document.getElementById('networks'),s=document.getElementById('status');fetch('/api/wifi/scan').then(r=>r.json()).then(a=>{for(const n of a){const o=document.createElement('option');o.value=n.ssid;o.label=n.rssi+' dBm';l.append(o)}s.textContent=a.length?'请选择网络并输入密码':'未搜索到网络，请手动输入名称'}).catch(()=>s.textContent='搜索失败，请手动输入名称')</script>";
+            "<label>Wi-Fi 名称</label><input name=ssid maxlength=32 required>"
+            "<label>Wi-Fi 密码</label><input name=password type=password maxlength=63>"
+            "<button type=submit>连接 Wi-Fi</button></form>";
         httpd_resp_set_type(req, "text/html; charset=utf-8");
         return httpd_resp_send(req, SETUP_PAGE, HTTPD_RESP_USE_STRLEN);
     }
@@ -444,7 +415,9 @@ static esp_err_t root_handler(httpd_req_t *req)
         "input[type=range]{width:220px;vertical-align:middle}.danger{color:#b42318;border-color:#e3aaa5}"
         "code{background:#eef1f4;padding:2px 5px}</style><h1>OtakuLink</h1>"
         "<p><a href=/api/info><code>/api/info</code></a></p><h2>显示模式</h2>"
+        "<form method=post action=/api/display><input type=hidden name=mode value=claude><button>Claude</button></form>"
         "<form method=post action=/api/display><input type=hidden name=mode value=codex><button>Codex</button></form>"
+        "<form method=post action=/api/display><input type=hidden name=mode value=dual><button>双角色</button></form>"
         "<form method=post action=/api/display><input type=hidden name=mode value=net><button>网速</button></form>"
         "<form method=post action=/api/display><input type=hidden name=mode value=music><button>音乐</button></form>"
         "<h2>屏幕亮度</h2><form method=post action=/api/brightness>"
@@ -460,9 +433,10 @@ static esp_err_t captive_redirect_handler(httpd_req_t *req)
     if (!otakulink_network_is_provisioning()) {
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
     }
-    ESP_LOGI(TAG, "配网门户请求 path=%s", req->uri);
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return root_handler(req);
+    return httpd_resp_send(req, NULL, 0);
 }
 
 esp_err_t otakulink_http_start(void)
@@ -480,16 +454,22 @@ esp_err_t otakulink_http_start(void)
     const httpd_uri_t bridge = {.uri = "/api/bridge", .method = HTTP_POST, .handler = bridge_handler};
     const httpd_uri_t brightness = {.uri = "/api/brightness", .method = HTTP_POST, .handler = brightness_handler};
     const httpd_uri_t wifi = {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_handler};
-    const httpd_uri_t wifi_scan = {.uri = "/api/wifi/scan", .method = HTTP_GET,
-                                    .handler = wifi_scan_handler};
     const httpd_uri_t wifi_reset = {.uri = "/api/wifi/reset", .method = HTTP_POST,
                                      .handler = wifi_reset_handler};
+    const httpd_uri_t claude_upload = {.uri = "/sprite/claude", .method = HTTP_POST,
+                                       .handler = sprite_upload_handler, .user_ctx = (void *)1};
     const httpd_uri_t codex_upload = {.uri = "/sprite/codex", .method = HTTP_POST,
                                       .handler = sprite_upload_handler};
+    const httpd_uri_t claude_frames = {.uri = "/sprite/claude/frames", .method = HTTP_POST,
+                                       .handler = sprite_frames_upload_handler, .user_ctx = (void *)1};
     const httpd_uri_t codex_frames = {.uri = "/sprite/codex/frames", .method = HTTP_POST,
                                       .handler = sprite_frames_upload_handler};
+    const httpd_uri_t claude_download = {.uri = "/sprite/claude", .method = HTTP_GET,
+                                         .handler = sprite_download_handler, .user_ctx = (void *)1};
     const httpd_uri_t codex_download = {.uri = "/sprite/codex", .method = HTTP_GET,
                                         .handler = sprite_download_handler};
+    const httpd_uri_t claude_reset = {.uri = "/sprite/claude/reset", .method = HTTP_POST,
+                                      .handler = sprite_reset_handler, .user_ctx = (void *)1};
     const httpd_uri_t codex_reset = {.uri = "/sprite/codex/reset", .method = HTTP_POST,
                                      .handler = sprite_reset_handler};
     const httpd_uri_t captive_redirect = {.uri = "/*", .method = HTTP_GET,
@@ -500,11 +480,14 @@ esp_err_t otakulink_http_start(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &bridge));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &brightness));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &wifi));
-    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &wifi_scan));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &wifi_reset));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &claude_upload));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &codex_upload));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &claude_frames));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &codex_frames));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &claude_download));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &codex_download));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &claude_reset));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &codex_reset));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &captive_redirect));
     ESP_LOGI(TAG, "HTTP 服务已启动，端口=80");

@@ -13,19 +13,23 @@
 #define LITTLEFS_BASE "/littlefs"
 
 static const char *TAG = "OTAKULINK_SPRITE";
+static const char *CLAUDE_PATH = LITTLEFS_BASE "/claude.gif";
 static const char *CODEX_PATH = LITTLEFS_BASE "/codex.gif";
+static const char *CLAUDE_TEMP = LITTLEFS_BASE "/claude.tmp";
 static const char *CODEX_TEMP = LITTLEFS_BASE "/codex.tmp";
+static const char *CLAUDE_FRAMES_PATH = LITTLEFS_BASE "/claude.spr";
 static const char *CODEX_FRAMES_PATH = LITTLEFS_BASE "/codex.spr";
+static const char *CLAUDE_FRAMES_TEMP = LITTLEFS_BASE "/claude.spr.tmp";
 static const char *CODEX_FRAMES_TEMP = LITTLEFS_BASE "/codex.spr.tmp";
 
-const char *otakulink_sprite_path(void)
+const char *otakulink_sprite_path(bool claude)
 {
-    return CODEX_PATH;
+    return claude ? CLAUDE_PATH : CODEX_PATH;
 }
 
-const char *otakulink_sprite_frames_path(void)
+const char *otakulink_sprite_frames_path(bool claude)
 {
-    return CODEX_FRAMES_PATH;
+    return claude ? CLAUDE_FRAMES_PATH : CODEX_FRAMES_PATH;
 }
 
 static bool file_exists(const char *path)
@@ -38,14 +42,14 @@ static bool file_exists(const char *path)
     return true;
 }
 
-bool otakulink_sprite_exists(void)
+bool otakulink_sprite_exists(bool claude)
 {
-    return file_exists(otakulink_sprite_path());
+    return file_exists(otakulink_sprite_path(claude));
 }
 
-bool otakulink_sprite_frames_exist(void)
+bool otakulink_sprite_frames_exist(bool claude)
 {
-    return file_exists(otakulink_sprite_frames_path());
+    return file_exists(otakulink_sprite_frames_path(claude));
 }
 
 esp_err_t otakulink_sprite_init(void)
@@ -67,18 +71,20 @@ esp_err_t otakulink_sprite_init(void)
     if (esp_littlefs_info("littlefs", &total, &used) == ESP_OK) {
         ESP_LOGI(TAG, "LittleFS 已挂载 total=%u used=%u", (unsigned)total, (unsigned)used);
     }
-    otakulink_state_set_custom_sprite(otakulink_sprite_exists() ||
-                                      otakulink_sprite_frames_exist());
+    otakulink_state_set_custom_sprite(true, otakulink_sprite_exists(true) ||
+                                            otakulink_sprite_frames_exist(true));
+    otakulink_state_set_custom_sprite(false, otakulink_sprite_exists(false) ||
+                                             otakulink_sprite_frames_exist(false));
     return ESP_OK;
 }
 
-esp_err_t otakulink_sprite_frames_save(const uint8_t *data, size_t size)
+esp_err_t otakulink_sprite_frames_save(bool claude, const uint8_t *data, size_t size)
 {
     if (!otakulink_sprite_frames_validate(data, size, NULL)) {
         return ESP_ERR_INVALID_ARG;
     }
-    const char *temporary = CODEX_FRAMES_TEMP;
-    const char *target = otakulink_sprite_frames_path();
+    const char *temporary = claude ? CLAUDE_FRAMES_TEMP : CODEX_FRAMES_TEMP;
+    const char *target = otakulink_sprite_frames_path(claude);
     FILE *file = fopen(temporary, "wb");
     if (file == NULL) {
         return ESP_FAIL;
@@ -90,19 +96,20 @@ esp_err_t otakulink_sprite_frames_save(const uint8_t *data, size_t size)
         unlink(temporary);
         return ESP_FAIL;
     }
-    otakulink_state_set_custom_sprite(true);
-    ESP_LOGI(TAG, "Codex RGB565 帧包已保存 size=%u", (unsigned)size);
+    otakulink_state_set_custom_sprite(claude, true);
+    ESP_LOGI(TAG, "%s RGB565 帧包已保存 size=%u", claude ? "Claude" : "Codex",
+             (unsigned)size);
     return ESP_OK;
 }
 
-esp_err_t otakulink_sprite_save(const uint8_t *data, size_t size)
+esp_err_t otakulink_sprite_save(bool claude, const uint8_t *data, size_t size)
 {
     if (otakulink_gif_validate(data, size, NULL, NULL) != OTAKULINK_GIF_OK) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    const char *temporary = CODEX_TEMP;
-    const char *target = otakulink_sprite_path();
+    const char *temporary = claude ? CLAUDE_TEMP : CODEX_TEMP;
+    const char *target = otakulink_sprite_path(claude);
     FILE *file = fopen(temporary, "wb");
     if (file == NULL) {
         ESP_LOGE(TAG, "无法创建临时桌宠文件 errno=%d", errno);
@@ -120,22 +127,22 @@ esp_err_t otakulink_sprite_save(const uint8_t *data, size_t size)
         ESP_LOGE(TAG, "替换桌宠文件失败 errno=%d", errno);
         return ESP_FAIL;
     }
-    otakulink_state_set_custom_sprite(true);
-    ESP_LOGI(TAG, "Codex 桌宠已保存 size=%u", (unsigned)size);
+    otakulink_state_set_custom_sprite(claude, true);
+    ESP_LOGI(TAG, "%s 桌宠已保存 size=%u", claude ? "Claude" : "Codex", (unsigned)size);
     return ESP_OK;
 }
 
-esp_err_t otakulink_sprite_reset(void)
+esp_err_t otakulink_sprite_reset(bool claude)
 {
-    const char *path = otakulink_sprite_path();
+    const char *path = otakulink_sprite_path(claude);
     if (unlink(path) != 0 && errno != ENOENT) {
         return ESP_FAIL;
     }
-    path = otakulink_sprite_frames_path();
+    path = otakulink_sprite_frames_path(claude);
     if (unlink(path) != 0 && errno != ENOENT) {
         return ESP_FAIL;
     }
-    otakulink_state_set_custom_sprite(false);
-    ESP_LOGI(TAG, "Codex 桌宠已恢复默认");
+    otakulink_state_set_custom_sprite(claude, false);
+    ESP_LOGI(TAG, "%s 桌宠已恢复默认", claude ? "Claude" : "Codex");
     return ESP_OK;
 }

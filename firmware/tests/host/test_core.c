@@ -10,12 +10,14 @@ _Static_assert(sizeof(otakulink_music_asset_state_t) <= 96,
 
 static void test_display_mode_rejects_removed_and_unknown_modes(void)
 {
-    otakulink_display_mode_t mode = OTAKULINK_MODE_CODEX;
+    otakulink_display_mode_t mode = OTAKULINK_MODE_DUAL;
 
+    assert(otakulink_display_mode_parse("claude", &mode));
+    assert(mode == OTAKULINK_MODE_CLAUDE);
     assert(otakulink_display_mode_parse("codex", &mode));
     assert(mode == OTAKULINK_MODE_CODEX);
-    assert(!otakulink_display_mode_parse("claude", &mode));
-    assert(!otakulink_display_mode_parse("dual", &mode));
+    assert(otakulink_display_mode_parse("dual", &mode));
+    assert(mode == OTAKULINK_MODE_DUAL);
     assert(otakulink_display_mode_parse("net", &mode));
     assert(mode == OTAKULINK_MODE_NET);
     assert(otakulink_display_mode_parse("music", &mode));
@@ -34,17 +36,13 @@ static void test_music_mode_uses_fast_bridge_poll(void)
 
 static void test_music_assets_prefetch_in_every_display_mode(void)
 {
-    assert(otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                            20000, 10000, true));
-    assert(otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                            20000, 19999, true));
-    assert(!otakulink_music_prefetch_enabled(false, "192.168.1.110:8765",
-                                             20000, 19999, true));
-    assert(!otakulink_music_prefetch_enabled(true, "", 20000, 19999, true));
-    assert(!otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                             20001, 10000, true));
-    assert(!otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                             20000, 10000, false));
+    assert(otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_MUSIC,
+                                            "192.168.1.110:8765"));
+    assert(otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_DUAL,
+                                            "192.168.1.110:8765"));
+    assert(!otakulink_music_prefetch_enabled(false, OTAKULINK_MODE_MUSIC,
+                                             "192.168.1.110:8765"));
+    assert(!otakulink_music_prefetch_enabled(true, OTAKULINK_MODE_MUSIC, ""));
 }
 
 static void test_bridge_becomes_stale_only_after_ten_seconds(void)
@@ -126,9 +124,9 @@ static void test_url_decode_accepts_standard_form_encoding(void)
     assert(otakulink_url_decode(host));
     assert(strcmp(host, "192.168.1.104:8765") == 0);
 
-    char text[] = "Codex%20Bridge";
+    char text[] = "Claude+Codex%20Bridge";
     assert(otakulink_url_decode(text));
-    assert(strcmp(text, "Codex Bridge") == 0);
+    assert(strcmp(text, "Claude Codex Bridge") == 0);
 
     char invalid_hex[] = "%GG";
     assert(!otakulink_url_decode(invalid_hex));
@@ -154,22 +152,6 @@ static void test_wifi_credentials_and_retry_policy(void)
     assert(!otakulink_wifi_should_provision(OTAKULINK_WIFI_RETRY_LIMIT - 1));
     assert(otakulink_wifi_should_provision(OTAKULINK_WIFI_RETRY_LIMIT));
     assert(otakulink_wifi_should_provision(OTAKULINK_WIFI_RETRY_LIMIT + 1));
-}
-
-static void test_wifi_provisioning_stops_old_retries_and_recovers_from_bad_credentials(void)
-{
-    assert(otakulink_wifi_disconnect_action(false, false, 1) ==
-           OTAKULINK_WIFI_ACTION_RETRY);
-    assert(otakulink_wifi_disconnect_action(false, false,
-                                            OTAKULINK_WIFI_RETRY_LIMIT) ==
-           OTAKULINK_WIFI_ACTION_START_SETUP);
-    assert(otakulink_wifi_disconnect_action(true, false, 1) ==
-           OTAKULINK_WIFI_ACTION_WAIT);
-    assert(otakulink_wifi_disconnect_action(true, true, 1) ==
-           OTAKULINK_WIFI_ACTION_RETRY);
-    assert(otakulink_wifi_disconnect_action(true, true,
-                                            OTAKULINK_WIFI_CREDENTIAL_RETRY_LIMIT) ==
-           OTAKULINK_WIFI_ACTION_START_SETUP);
 }
 
 static void test_captive_dns_reply_points_to_setup_page(void)
@@ -314,7 +296,6 @@ int main(void)
     test_bridge_host_requires_ipv4_and_valid_port();
     test_url_decode_accepts_standard_form_encoding();
     test_wifi_credentials_and_retry_policy();
-    test_wifi_provisioning_stops_old_retries_and_recovers_from_bad_credentials();
     test_captive_dns_reply_points_to_setup_page();
     test_multipart_gif_extracts_only_the_file_payload();
     test_quota_display_prefers_primary_window();

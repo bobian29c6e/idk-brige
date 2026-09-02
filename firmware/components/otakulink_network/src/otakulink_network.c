@@ -25,7 +25,6 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static otakulink_network_info_t s_info;
 static unsigned s_disconnect_count;
 static bool s_reconfigure_pending;
-static bool s_applying_credentials;
 static char s_pending_ssid[33];
 static char s_pending_password[64];
 static uint8_t s_dns_query[512];
@@ -173,22 +172,7 @@ static void network_event(void *argument,
                           void *event_data)
 {
     (void)argument;
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STACONNECTED) {
-        const wifi_event_ap_staconnected_t *event = event_data;
-        ESP_LOGI(TAG, "手机已连接配网热点 AID=%u", event != NULL ? event->aid : 0);
-        return;
-    }
-
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STADISCONNECTED) {
-        const wifi_event_ap_stadisconnected_t *event = event_data;
-        ESP_LOGI(TAG, "手机已断开配网热点 AID=%u", event != NULL ? event->aid : 0);
-        return;
-    }
-
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        if (otakulink_network_is_provisioning()) {
-            return;
-        }
         ESP_LOGI(TAG, "STA 已启动，正在连接 SSID=%s", s_info.ssid);
         esp_err_t err = esp_wifi_connect();
         if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
@@ -202,9 +186,7 @@ static void network_event(void *argument,
         taskENTER_CRITICAL(&s_lock);
         s_info.connected = false;
         s_info.rssi = 0;
-        s_info.last_disconnect_reason = event != NULL ? event->reason : 0;
         bool provisioning = s_info.provisioning;
-        bool applying_credentials = s_applying_credentials;
         if (!provisioning) {
             s_info.ip[0] = '\0';
         }
@@ -213,27 +195,12 @@ static void network_event(void *argument,
         ESP_LOGW(TAG, "Wi-Fi 已断开，原因=%u，连续失败=%u/%u",
                  event != NULL ? event->reason : 0, s_disconnect_count,
                  OTAKULINK_WIFI_RETRY_LIMIT);
-        otakulink_wifi_action_t action = otakulink_wifi_disconnect_action(
-            provisioning, applying_credentials, s_disconnect_count);
-        if (action == OTAKULINK_WIFI_ACTION_START_SETUP) {
-            taskENTER_CRITICAL(&s_lock);
-            s_applying_credentials = false;
-            s_reconfigure_pending = false;
-            taskEXIT_CRITICAL(&s_lock);
-            esp_err_t err = configure_setup_ap(false);
+        if (!provisioning && otakulink_wifi_should_provision(s_disconnect_count)) {
+            esp_err_t err = configure_setup_ap(true);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "启动恢复配网失败: %s", esp_err_to_name(err));
             }
-            char detail[48];
-            snprintf(detail, sizeof(detail), "Retry setup (reason %u)",
-                     event != NULL ? event->reason : 0);
-            otakulink_display_show_boot("Wi-Fi connection failed", detail);
-            return;
-        }
-        if (action == OTAKULINK_WIFI_ACTION_WAIT) {
-            return;
-        }
-        if (!provisioning) {
+        } else if (!provisioning) {
             otakulink_display_show_boot("Wi-Fi disconnected", "Retrying connection...");
         }
         esp_err_t err = esp_wifi_connect();
@@ -253,9 +220,6 @@ static void network_event(void *argument,
         taskENTER_CRITICAL(&s_lock);
         s_info.connected = true;
         s_info.provisioning = false;
-        s_info.last_disconnect_reason = 0;
-        s_applying_credentials = false;
-        s_reconfigure_pending = false;
         strlcpy(s_info.ip, ip, sizeof(s_info.ip));
         s_info.rssi = access_point.rssi;
         taskEXIT_CRITICAL(&s_lock);
@@ -344,15 +308,13 @@ bool otakulink_network_is_provisioning(void)
 static void reconfigure_task(void *argument)
 {
     (void)argument;
-    vTaskDelay(pdMS_TO_TICKS(1500));
+    vTaskDelay(pdMS_TO_TICKS(300));
 
     char ssid[sizeof(s_pending_ssid)];
     char password[sizeof(s_pending_password)];
     taskENTER_CRITICAL(&s_lock);
     strlcpy(ssid, s_pending_ssid, sizeof(ssid));
     strlcpy(password, s_pending_password, sizeof(password));
-    s_applying_credentials = true;
-    s_disconnect_count = 0;
     taskEXIT_CRITICAL(&s_lock);
 
     esp_err_t err = configure_setup_ap(true);
@@ -370,51 +332,12 @@ static void reconfigure_task(void *argument)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "应用新 Wi-Fi 配置失败: %s", esp_err_to_name(err));
-        taskENTER_CRITICAL(&s_lock);
-        s_applying_credentials = false;
-        s_reconfigure_pending = false;
-        taskEXIT_CRITICAL(&s_lock);
-        configure_setup_ap(false);
     }
-    vTaskDelete(NULL);
-}
 
-esp_err_t otakulink_network_scan(otakulink_wifi_network_t *networks,
-                                 size_t capacity, size_t *count)
-{
-    if (networks == NULL || count == NULL || capacity == 0 ||
-        !otakulink_network_is_provisioning()) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    *count = 0;
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
-    if (err != ESP_OK) {
-        return err;
-    }
-    wifi_scan_config_t scan = {.show_hidden = false};
-    err = esp_wifi_scan_start(&scan, true);
-    uint16_t found = capacity > UINT16_MAX ? UINT16_MAX : (uint16_t)capacity;
-    wifi_ap_record_t records[16];
-    if (found > 16) {
-        found = 16;
-    }
-    if (err == ESP_OK) {
-        err = esp_wifi_scan_get_ap_records(&found, records);
-    }
-    esp_err_t mode_err = esp_wifi_set_mode(WIFI_MODE_AP);
-    if (err != ESP_OK) {
-        return err;
-    }
-    if (mode_err != ESP_OK) {
-        return mode_err;
-    }
-    for (uint16_t i = 0; i < found; ++i) {
-        strlcpy(networks[i].ssid, (const char *)records[i].ssid,
-                sizeof(networks[i].ssid));
-        networks[i].rssi = records[i].rssi;
-    }
-    *count = found;
-    return ESP_OK;
+    taskENTER_CRITICAL(&s_lock);
+    s_reconfigure_pending = false;
+    taskEXIT_CRITICAL(&s_lock);
+    vTaskDelete(NULL);
 }
 
 esp_err_t otakulink_network_set_credentials(const char *ssid, const char *password)
