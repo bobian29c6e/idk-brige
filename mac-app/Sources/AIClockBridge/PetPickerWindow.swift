@@ -1,7 +1,7 @@
 import AppKit
 
 // "更换桌宠动画" window: browse petdex.dev's gallery, preview an animation
-// row, and push it to the clock as the Claude or Codex character. All AppKit,
+// row, and push it to the clock as the Codex character. All AppKit,
 // one class, retained as a singleton so the menu can open it repeatedly.
 final class PetPickerWindowController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     NSSearchFieldDelegate {
@@ -53,7 +53,7 @@ final class PetPickerWindowController: NSObject, NSTableViewDataSource, NSTableV
         scroll.documentView = tableView
         scroll.hasVerticalScroller = true
 
-        targetPopup.addItems(withTitles: ["Claude 角色"])
+        targetPopup.addItems(withTitles: ["Codex 角色"])
         statePopup.addItems(withTitles: PetdexService.states.map { $0.label })
         statePopup.selectItem(at: PetdexService.states.firstIndex { $0.id == "running" } ?? 0)
         targetPopup.target = self
@@ -168,7 +168,7 @@ final class PetPickerWindowController: NSObject, NSTableViewDataSource, NSTableV
 
     /// Device slot pixel sizes must match the firmware's sprite constants.
     private var slotSize: (slot: String, w: Int, h: Int) {
-        ("claude", 120, 120)
+        ("codex", 120, 120)
     }
 
     @objc private func previewSelectionChanged() {

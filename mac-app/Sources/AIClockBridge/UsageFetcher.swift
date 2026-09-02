@@ -23,6 +23,12 @@ struct ProviderUsage {
 final class UsageFetcher {
     static let defaultAutoRefreshInterval: TimeInterval = 60
 
+    static func quotaWindow(seconds: Double?) -> String? {
+        guard let seconds else { return nil }
+        if (4 * 3600)...(6 * 3600) ~= seconds { return "primary" }
+        return seconds >= 2 * 86400 ? "weekly" : nil
+    }
+
     private let lock = NSLock()
     private var _claude = ProviderUsage()
     private var _codex = ProviderUsage()
@@ -67,22 +73,17 @@ final class UsageFetcher {
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            let claude = self.fetchClaude()
             let codex = self.fetchCodex()
             self.lock.lock()
             // Keep the last good numbers when a refresh only produced an
             // error (network hiccup / 429) - stale quota beats no quota.
-            self._claude = Self.merge(old: self._claude, new: claude)
             self._codex = Self.merge(old: self._codex, new: codex)
-            let mergedClaude = self._claude
             let mergedCodex = self._codex
             self.fetching = false
-            let backoff: TimeInterval = claude.rateLimited ? self.rateLimitBackoff : self.minFetchInterval
+            let backoff: TimeInterval = codex.rateLimited ? self.rateLimitBackoff : self.minFetchInterval
             self.nextAllowedFetch = Date().addingTimeInterval(backoff)
             self.lock.unlock()
-            Self.saveCache(mergedClaude, key: Self.claudeCacheKey)
             Self.saveCache(mergedCodex, key: Self.codexCacheKey)
-            if let e = claude.error { FileHandle.standardError.write(Data("[usage] claude: \(e)\n".utf8)) }
             if let e = codex.error { FileHandle.standardError.write(Data("[usage] codex: \(e)\n".utf8)) }
             DispatchQueue.main.async { self.onUpdate?() }
         }
@@ -96,7 +97,7 @@ final class UsageFetcher {
         guard u.primaryPct != nil || u.weeklyPct != nil else { return }
         let now = Date().timeIntervalSince1970
         var dict: [String: Any] = ["at": now]
-        if let p = u.primaryPct { dict["pPct"] = p }
+        if let p = u.primaryPct { dict["pPct"] = p; dict["pConfirmed"] = 1 }
         if let r = u.primaryResetMin { dict["pResetAt"] = now + Double(r) * 60 }
         if let w = u.weeklyPct { dict["wPct"] = w }
         if let r = u.weeklyResetMin { dict["wResetAt"] = now + Double(r) * 60 }
@@ -112,7 +113,9 @@ final class UsageFetcher {
         let at = (dict["at"] as? NSNumber)?.doubleValue ?? 0
         guard now - at < cacheMaxAge else { return nil }   // drop stale cache
         var u = ProviderUsage()
-        u.primaryPct = (dict["pPct"] as? NSNumber)?.doubleValue
+        if (dict["pConfirmed"] as? NSNumber)?.intValue == 1 {
+            u.primaryPct = (dict["pPct"] as? NSNumber)?.doubleValue
+        }
         u.weeklyPct = (dict["wPct"] as? NSNumber)?.doubleValue
         guard u.primaryPct != nil || u.weeklyPct != nil else { return nil }
         if let r = (dict["pResetAt"] as? NSNumber)?.doubleValue { u.primaryResetMin = max(0, Int((r - now) / 60)) }
@@ -235,25 +238,24 @@ final class UsageFetcher {
             usage.error = "Codex 用量响应解析失败"
             return usage
         }
-        // Codex dropped the 5h window (2026-07): primary_window now carries
-        // the weekly (604800s) limit and secondary_window is null. Classify
-        // each window by its advertised length instead of trusting the slot,
-        // so both the old (5h+weekly) and new (weekly-only) shapes map right.
+        // Classify each window by its advertised length so both 5h+weekly and
+        // weekly-only accounts map correctly.
         let now = Date().timeIntervalSince1970
-        for (key, fallbackSec) in [("primary_window", 5.0 * 3600), ("secondary_window", 7.0 * 86400)] {
+        for key in ["primary_window", "secondary_window"] {
             guard let w = rateLimit[key] as? [String: Any] else { continue }
             let pct = (w["used_percent"] as? NSNumber)?.doubleValue
             var resetMin: Int?
             if let reset = (w["reset_at"] as? NSNumber)?.doubleValue {
                 resetMin = max(0, Int((reset - now) / 60))
             }
-            let windowSec = (w["limit_window_seconds"] as? NSNumber)?.doubleValue ?? fallbackSec
-            if windowSec >= 2 * 86400 {
+            let window = Self.quotaWindow(
+                seconds: (w["limit_window_seconds"] as? NSNumber)?.doubleValue)
+            if window == "weekly" {
                 if usage.weeklyPct == nil {
                     usage.weeklyPct = pct
                     usage.weeklyResetMin = resetMin
                 }
-            } else if usage.primaryPct == nil {
+            } else if window == "primary", usage.primaryPct == nil {
                 usage.primaryPct = pct
                 usage.primaryResetMin = resetMin
             }
