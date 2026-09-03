@@ -522,15 +522,16 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
                 continue
             }
             if custom { fetchCustomSprite(slot: slot, revision: info.spriteRev) }
-            else { loadDefaultSprite(slot: slot, revision: info.spriteRev) }
+            else { clearSprite(slot: slot) }
         }
     }
 
-    private func loadDefaultSprite(slot: String, revision: Int) {
-        guard let url = ResourceLoader.url(name: "\(slot)-default", extension: "gif"),
-              let data = try? Data(contentsOf: url) else { return }
-        storeSprite(decodeAnimatedGif(data), slot: slot, revision: revision,
-                    custom: false, state: nil)
+    private func clearSprite(slot: String) {
+        spriteCache.removeValue(forKey: slot)
+        guard slot == "codex", !mirror.codexFrames.isEmpty else { return }
+        mirror.codexFrames = []
+        mirror.codexFrameIndex = 0
+        mirror.needsDisplay = true
     }
 
     private func fetchCustomSprite(slot: String, revision: Int) {

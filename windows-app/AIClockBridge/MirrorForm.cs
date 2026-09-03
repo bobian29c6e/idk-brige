@@ -547,20 +547,36 @@ sealed class MirrorForm : Form
                 ApplySprite(slot, cached.Frames);
                 continue;
             }
-            if (_fetchingSlots.Add(slot)) _ = LoadSprite(slot, info.SpriteRev, custom);
+            if (custom)
+            {
+                if (_fetchingSlots.Add(slot)) _ = LoadSprite(slot, info.SpriteRev);
+            }
+            else
+            {
+                ClearSprite(slot);
+            }
         }
     }
 
-    async Task LoadSprite(string slot, int revision, bool custom)
+    async Task LoadSprite(string slot, int revision)
     {
         try
         {
-            var data = custom ? await DeviceClient.FetchSpriteGif(slot)
-                : LoadEmbeddedBytes($"{slot}-default.gif");
-            StoreSprite(slot, data, revision, custom, "");
+            var data = await DeviceClient.FetchSpriteGif(slot);
+            StoreSprite(slot, data, revision, true, "");
         }
         catch { }
         finally { _fetchingSlots.Remove(slot); }
+    }
+
+    void ClearSprite(string slot)
+    {
+        if (_spriteCache.Remove(slot, out var old))
+            foreach (var frame in old.Frames) frame.Dispose();
+        if (slot != "codex" || _mirror.CodexFrames.Count == 0) return;
+        _mirror.CodexFrames = new List<Bitmap>();
+        _mirror.CodexFrameIndex = 0;
+        _mirror.Invalidate();
     }
 
     void StoreSprite(string slot, byte[] data, int revision, bool custom, string state)
@@ -584,18 +600,6 @@ sealed class MirrorForm : Form
     {
         _mirror.CodexFrames = frames;
         _mirror.Invalidate();
-    }
-
-    static byte[] LoadEmbeddedBytes(string suffix)
-    {
-        var assembly = typeof(MirrorForm).Assembly;
-        var name = assembly.GetManifestResourceNames()
-            .FirstOrDefault(candidate => candidate.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
-        if (name == null) return Array.Empty<byte>();
-        using var stream = assembly.GetManifestResourceStream(name);
-        using var output = new MemoryStream();
-        stream?.CopyTo(output);
-        return output.ToArray();
     }
 
     static List<Bitmap> DecodeGif(byte[] data)

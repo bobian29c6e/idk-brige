@@ -83,6 +83,23 @@ final class CodexDesktopPetSourceTests: XCTestCase {
         XCTAssertEqual(try source.spriteData(avatarID: "unknown"), Data([1, 2, 3]))
     }
 
+    func testDiscoversSpriteDirectlyWhenCurrentAppHasNoPetAssetModule() throws {
+        let root = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = root.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        let asar = makeAsar(files: [
+            "webview/assets/codex-spritesheet-v6-a1b2c3.webp": Data([1, 2, 3]),
+            "webview/assets/null-signal-spritesheet-v7-z9y8x7.webp": Data([4, 5, 6]),
+        ])
+        try asar.write(to: resources.appendingPathComponent("app.asar"))
+        let source = CodexDesktopPetSource(chatGPTAppURL: root,
+                                           stateURL: root.appendingPathComponent("missing.json"),
+                                           configURL: root.appendingPathComponent("missing.toml"))
+
+        XCTAssertEqual(try source.spriteData(avatarID: "null-signal"), Data([4, 5, 6]))
+    }
+
     func testBuildAnimationCropsScalesAndEncodesDeviceFrames() throws {
         let sheet = try makeTestSheet()
         let root = tempDirectory()

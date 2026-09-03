@@ -43,6 +43,23 @@ public static class StatusParsing
         return status;
     }
 
+    public static string RecentCodexSessionStatus(IEnumerable<string> lines)
+    {
+        // A long tool response can push task_started outside the bounded tail.
+        // A recently written session stays active until completion is visible.
+        return CodexLifecycleStatus(lines) ?? "working";
+    }
+
+    public static string ApplyCodexEventStatus(string lifecycleStatus, string eventState,
+                                                bool eventIsFresh)
+    {
+        if (!eventIsFresh) return lifecycleStatus;
+        if (eventState == "working") return "working";
+        // Codex hooks carry no session ID. Stop from one session cannot make
+        // another active session idle, so lifecycle scanning remains authoritative.
+        return lifecycleStatus;
+    }
+
     public static int CodexTokenDelta(IEnumerable<string> lines, double dayStartEpoch)
     {
         var baseline = 0;

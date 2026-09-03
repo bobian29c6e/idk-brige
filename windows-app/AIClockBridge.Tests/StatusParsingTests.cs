@@ -48,6 +48,32 @@ public class StatusParsingTests
     }
 
     [Fact]
+    public void RecentlyModifiedSessionWithoutLifecycleMarkerIsStillWorking()
+    {
+        var outputOnly = new[]
+        {
+            "{\"timestamp\":\"2026-09-02T12:55:02.781Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_reasoning\"}}",
+        };
+
+        Assert.Equal("working", StatusParsing.RecentCodexSessionStatus(outputOnly));
+        Assert.Equal("idle", StatusParsing.RecentCodexSessionStatus(new[]
+        {
+            outputOnly[0], Event("task_complete"),
+        }));
+    }
+
+    [Fact]
+    public void StopHookDoesNotOverrideAnotherWorkingSession()
+    {
+        Assert.Equal("working", StatusParsing.ApplyCodexEventStatus(
+            "working", "idle", eventIsFresh: true));
+        Assert.Equal("working", StatusParsing.ApplyCodexEventStatus(
+            "idle", "working", eventIsFresh: true));
+        Assert.Equal("working", StatusParsing.ApplyCodexEventStatus(
+            "working", "idle", eventIsFresh: false));
+    }
+
+    [Fact]
     public void CodexQuotaPrefersFiveHourWindowWhenPresent()
     {
         Assert.Equal("5H", Presentation.CodexQuotaLabel(25, 40));

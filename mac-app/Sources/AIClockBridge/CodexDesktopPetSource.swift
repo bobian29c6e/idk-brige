@@ -266,12 +266,23 @@ final class CodexDesktopPetSource {
 
     private func spritePath(avatarID: String, in archive: MinimalAsarArchive) throws -> String {
         let paths = archive.filePaths()
+        func directSpritePath(for id: String) -> String? {
+            let prefix = "webview/assets/\(id)-spritesheet-"
+            return paths.first {
+                $0.lowercased().hasPrefix(prefix) && $0.lowercased().hasSuffix(".webp")
+            }
+        }
+        if let selected = directSpritePath(for: avatarID) { return selected }
+
         let modules = paths.filter {
             $0.hasPrefix("webview/assets/") &&
             $0.split(separator: "/").last?.hasPrefix("codex-pet-assets-") == true &&
             $0.hasSuffix(".js")
         }
-        guard !modules.isEmpty else { throw SourceError.assetModuleMissing }
+        guard !modules.isEmpty else {
+            if let fallback = directSpritePath(for: "codex") { return fallback }
+            throw SourceError.assetModuleMissing
+        }
         let existing = Set(paths)
         var discovered: [String: String] = [:]
 

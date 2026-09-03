@@ -158,6 +158,9 @@ sealed class CodexDesktopPetSource
     static string FindSpritePath(string avatarId, MinimalAsarArchive archive)
     {
         var paths = archive.FilePaths;
+        var direct = CodexPetSettings.DirectSpritePath(avatarId, paths);
+        if (direct != null) return direct;
+
         var existing = new HashSet<string>(paths, StringComparer.Ordinal);
         var discovered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var modulePath in paths.Where(path => path.StartsWith("webview/assets/")
@@ -182,6 +185,8 @@ sealed class CodexDesktopPetSource
         }
         if (discovered.TryGetValue(avatarId, out var selected)) return selected;
         if (discovered.TryGetValue("codex", out var fallback)) return fallback;
+        direct = CodexPetSettings.DirectSpritePath("codex", paths);
+        if (direct != null) return direct;
         throw new FileNotFoundException("未找到 Codex 官方宠物 spritesheet");
     }
 

@@ -52,9 +52,37 @@ final class StatusServiceTests: XCTestCase {
         ]), "working")
     }
 
+    func testRecentlyModifiedSessionWithoutLifecycleMarkerIsStillWorking() {
+        let outputOnly = Substring("""
+        {"timestamp":"2026-09-02T12:55:02.781Z","type":"event_msg","payload":{"type":"agent_reasoning"}}
+        """)
+        let completed = Substring("""
+        {"timestamp":"2026-09-02T12:55:03.000Z","type":"event_msg","payload":{"type":"task_complete"}}
+        """)
+
+        XCTAssertEqual(StatusService.recentCodexSessionStatus(lines: [outputOnly]), "working")
+        XCTAssertEqual(StatusService.recentCodexSessionStatus(lines: [outputOnly, completed]), "idle")
+    }
+
     func testAnyWorkingCodexSessionKeepsAggregateStatusWorking() {
         XCTAssertEqual(StatusService.aggregateCodexLifecycleStatuses(["idle", "working"]), "working")
         XCTAssertEqual(StatusService.aggregateCodexLifecycleStatuses(["idle", nil]), "idle")
+    }
+
+    func testCodexStopHookDoesNotOverrideAnotherWorkingSession() {
+        let service = StatusService(
+            baseStatusLoader: {
+                (ClaudeStatus(status: "idle"), CodexStatus(status: "working"))
+            },
+            codexLifecycleLoader: { "working" })
+
+        let deadline = Date().addingTimeInterval(1)
+        while service.snapshot().codex.status != "working", Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        service.recordEvent(agent: "codex", event: "Stop")
+
+        XCTAssertEqual(service.snapshot().codex.status, "working")
     }
 
     func testCodexDailyTokensUsesTimestampDeltaAcrossMidnight() {

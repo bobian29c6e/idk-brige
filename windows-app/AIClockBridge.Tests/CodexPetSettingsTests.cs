@@ -22,4 +22,18 @@ public class CodexPetSettingsTests
     {
         Assert.Null(CodexPetSettings.SelectedAvatarIdFromConfig(config));
     }
+
+    [Fact]
+    public void FindsCurrentOfficialSpriteWithoutLegacyAssetModule()
+    {
+        var paths = new[]
+        {
+            "webview/assets/codex-spritesheet-v6-a1b2c3.webp",
+            "webview/assets/null-signal-spritesheet-v7-z9y8x7.webp",
+        };
+
+        Assert.Equal("webview/assets/null-signal-spritesheet-v7-z9y8x7.webp",
+            CodexPetSettings.DirectSpritePath("null-signal", paths));
+        Assert.Null(CodexPetSettings.DirectSpritePath("hoots", paths));
+    }
 }

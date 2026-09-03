@@ -214,6 +214,13 @@ sealed class StatusService
         return logStatus;
     }
 
+    static string OverrideCodexStatus(string lifecycleStatus, AgentEvent ev, double now)
+    {
+        return StatusParsing.ApplyCodexEventStatus(
+            lifecycleStatus, ev?.State,
+            ev != null && now - ev.At < Math.Max(WorkingEventTTL, IdleEventTTL));
+    }
+
     const double WorkingThreshold = 20;        // log touched within this -> "working"
     const double IdleThreshold = 30 * 60;      // within this -> "idle", else "offline"
     const double CacheTTL = 5;
@@ -280,7 +287,7 @@ sealed class StatusService
             }
             if (_liveCodexStatus != null) snap.Codex.Status = _liveCodexStatus;
             snap.Claude.Status = OverrideStatus(snap.Claude.Status, _claudeEvent, now);
-            snap.Codex.Status = OverrideStatus(snap.Codex.Status, _codexEvent, now);
+            snap.Codex.Status = OverrideCodexStatus(snap.Codex.Status, _codexEvent, now);
             snap.Claude.NeedsInput = NeedsInput(_claudeNeedsInputAt, now);
             snap.Codex.NeedsInput = NeedsInput(_codexNeedsInputAt, now);
             playingProvider = MusicPlayingProvider;
@@ -466,7 +473,7 @@ sealed class StatusService
     {
         var statuses = _codexLifecycleFiles.RecentPaths(
             TimeSpan.FromSeconds(CodexLifecycleFreshSeconds))
-            .Select(path => StatusParsing.CodexLifecycleStatus(ReadTailLines(path, 256 * 1024)));
+            .Select(path => StatusParsing.RecentCodexSessionStatus(ReadTailLines(path, 256 * 1024)));
         return StatusParsing.AggregateCodexLifecycleStatuses(statuses);
     }
 
@@ -526,10 +533,9 @@ sealed class StatusService
         {
             var lines = ReadLines(file);
             if (lines == null) continue;
-            var lifecycle = StatusParsing.CodexLifecycleStatus(lines);
-            if (lifecycle != null && now - mtime <= CodexLifecycleFreshSeconds)
+            if (now - mtime <= CodexLifecycleFreshSeconds)
             {
-                lifecycleStatuses.Add(lifecycle);
+                lifecycleStatuses.Add(StatusParsing.RecentCodexSessionStatus(lines));
             }
             tokensToday += StatusParsing.CodexTokenDelta(lines, todayStart);
             foreach (var line in lines)

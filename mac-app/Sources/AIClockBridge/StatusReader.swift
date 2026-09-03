@@ -143,6 +143,16 @@ final class StatusService {
         return logStatus
     }
 
+    private func overrideCodexStatus(_ lifecycleStatus: String,
+                                     with event: AgentEvent?, now: TimeInterval) -> String {
+        // Codex hooks do not include a session ID. A Stop from one task must not
+        // override the lifecycle scan while another task is still working.
+        if event?.state == "idle", lifecycleStatus == "working" {
+            return lifecycleStatus
+        }
+        return overrideStatus(lifecycleStatus, with: event, now: now)
+    }
+
     private let workingThreshold: TimeInterval = 20        // log touched within this -> "working"
     private let idleThreshold: TimeInterval = 30 * 60      // within this -> "idle", else "offline"
     private let cacheTTL: TimeInterval = 5
@@ -214,7 +224,7 @@ final class StatusService {
             snap.codex.status = liveCodexStatus
         }
         snap.claude.status = overrideStatus(snap.claude.status, with: claudeEvent, now: now)
-        snap.codex.status = overrideStatus(snap.codex.status, with: codexEvent, now: now)
+        snap.codex.status = overrideCodexStatus(snap.codex.status, with: codexEvent, now: now)
         snap.claude.needsInput = needsInput(claudeNeedsInputAt, now: now)
         snap.codex.needsInput = needsInput(codexNeedsInputAt, now: now)
         let playingProvider = musicPlayingProvider
@@ -343,6 +353,13 @@ final class StatusService {
         return status
     }
 
+    static func recentCodexSessionStatus(lines: [Substring]) -> String {
+        // The start marker can fall outside the bounded tail during a long
+        // tool call. A file that is still being written is active unless its
+        // visible tail contains an explicit completion event.
+        codexLifecycleStatus(lines: lines) ?? "working"
+    }
+
     static func aggregateCodexLifecycleStatuses(_ statuses: [String?]) -> String? {
         if statuses.contains(where: { $0 == "working" }) { return "working" }
         return statuses.contains(where: { $0 == "idle" }) ? "idle" : nil
@@ -361,7 +378,7 @@ final class StatusService {
                       let mtime = values.contentModificationDate,
                       mtime >= cutoff,
                       let lines = Self.tailLines(url, maxBytes: 256 * 1024) else { continue }
-                statuses.append(Self.codexLifecycleStatus(lines: lines))
+                statuses.append(Self.recentCodexSessionStatus(lines: lines))
             }
         }
         return Self.aggregateCodexLifecycleStatuses(statuses)
@@ -441,7 +458,7 @@ final class StatusService {
         for (url, mtime) in activeFiles {
             guard let lines = readLines(url) else { continue }
             if now - mtime <= 45 {
-                lifecycleStatuses.append(Self.codexLifecycleStatus(lines: lines))
+                lifecycleStatuses.append(Self.recentCodexSessionStatus(lines: lines))
             }
             tokensToday += Self.codexTokenDelta(lines: lines, since: todayStart)
             for line in lines where line.contains("\"token_count\"") {

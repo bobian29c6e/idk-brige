@@ -49,4 +49,12 @@ public static class CodexPetSettings
         }
         return null;
     }
+
+    public static string DirectSpritePath(string avatarId, IEnumerable<string> paths)
+    {
+        var prefix = $"webview/assets/{avatarId}-spritesheet-";
+        return paths.FirstOrDefault(path =>
+            path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase));
+    }
 }
