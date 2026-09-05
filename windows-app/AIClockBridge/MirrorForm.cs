@@ -305,6 +305,42 @@ sealed class MirrorControl : Control
     }
 }
 
+sealed class ModeButton : RadioButton
+{
+    static readonly Color SelectedColor = Color.FromArgb(10, 132, 255);
+    static readonly Color NormalColor = Color.FromArgb(58, 58, 60);
+
+    public ModeButton()
+    {
+        Appearance = Appearance.Button;
+        AutoSize = false;
+        Cursor = Cursors.Hand;
+        FlatStyle = FlatStyle.Flat;
+        FlatAppearance.BorderSize = 0;
+        TextAlign = ContentAlignment.MiddleCenter;
+        UseVisualStyleBackColor = false;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        var rect = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
+        using var path = new GraphicsPath();
+        var radius = Math.Min(Height / 2f, 8f * DeviceDpi / 96f);
+        path.AddArc(rect.Left, rect.Top, radius * 2, radius * 2, 180, 90);
+        path.AddArc(rect.Right - radius * 2, rect.Top, radius * 2, radius * 2, 270, 90);
+        path.AddArc(rect.Right - radius * 2, rect.Bottom - radius * 2, radius * 2, radius * 2, 0, 90);
+        path.AddArc(rect.Left, rect.Bottom - radius * 2, radius * 2, radius * 2, 90, 90);
+        path.CloseFigure();
+
+        using var background = new SolidBrush(Checked ? SelectedColor : NormalColor);
+        e.Graphics.FillPath(background, path);
+        TextRenderer.DrawText(e.Graphics, Text, Font, Rectangle.Round(rect), Color.White,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+    }
+}
+
 sealed class MirrorForm : Form
 {
     static readonly string[] Modes = { "codex", "net", "music" };
@@ -313,7 +349,7 @@ sealed class MirrorForm : Form
     readonly NetSpeedMonitor _netMonitor;
     readonly NowPlayingMonitor _nowPlaying;
     readonly MirrorControl _mirror = new();
-    readonly RadioButton[] _modeButtons;
+    readonly ModeButton[] _modeButtons;
     readonly Label _statusLabel = new();
     readonly TrackBar _brightness = new() { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None };
     readonly Label _brightnessValue = new();
@@ -343,25 +379,28 @@ sealed class MirrorForm : Form
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
         TopMost = true;
-        BackColor = SystemColors.Control;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        BackColor = Color.FromArgb(24, 24, 24);
         Padding = new Padding(1);
-        ClientSize = new Size(Px(520), Px(390));
+        ClientSize = new Size(520, 400);
 
-        _mirror.SetBounds(Px(20), Px(12), Px(480), Px(272));
+        _mirror.SetBounds(20, 12, 480, 272);
         Controls.Add(_mirror);
-        _modeButtons = new RadioButton[Modes.Length];
-        var segmentWidth = Px(480) / Modes.Length;
+        _modeButtons = new ModeButton[Modes.Length];
+        const int buttonGap = 4;
+        var segmentWidth = (480 - buttonGap * (Modes.Length - 1)) / Modes.Length;
         for (var i = 0; i < Modes.Length; i++)
         {
-            var button = new RadioButton
+            var button = new ModeButton
             {
-                Appearance = Appearance.Button,
                 Text = ModeLabels[i],
-                TextAlign = ContentAlignment.MiddleCenter,
                 Tag = Modes[i],
-                AutoSize = false,
             };
-            button.SetBounds(Px(20) + i * segmentWidth, Px(294), segmentWidth, Px(28));
+            var width = i == Modes.Length - 1
+                ? 480 - (segmentWidth + buttonGap) * i
+                : segmentWidth;
+            button.SetBounds(20 + i * (segmentWidth + buttonGap), 294, width, 30);
             button.CheckedChanged += ModeChanged;
             _modeButtons[i] = button;
             Controls.Add(button);
@@ -369,18 +408,18 @@ sealed class MirrorForm : Form
 
         var sun = new Label { Text = "☀", TextAlign = ContentAlignment.MiddleCenter,
                               ForeColor = SystemColors.GrayText };
-        sun.SetBounds(Px(20), Px(328), Px(24), Px(26));
+        sun.SetBounds(20, 330, 24, 26);
         Controls.Add(sun);
-        _brightness.SetBounds(Px(48), Px(328), Px(392), Px(26));
+        _brightness.SetBounds(48, 330, 392, 26);
         _brightness.Scroll += (_, _) => OnBrightnessInput(false);
         _brightness.MouseUp += (_, _) => OnBrightnessInput(true);
         Controls.Add(_brightness);
-        _brightnessValue.SetBounds(Px(444), Px(328), Px(56), Px(26));
+        _brightnessValue.SetBounds(444, 330, 56, 26);
         _brightnessValue.TextAlign = ContentAlignment.MiddleRight;
         _brightnessValue.ForeColor = SystemColors.GrayText;
         _brightnessValue.Text = "100%";
         Controls.Add(_brightnessValue);
-        _statusLabel.SetBounds(Px(20), Px(358), Px(480), Px(24));
+        _statusLabel.SetBounds(20, 364, 480, 28);
         _statusLabel.TextAlign = ContentAlignment.MiddleCenter;
         _statusLabel.ForeColor = SystemColors.GrayText;
         _statusLabel.Text = "连接设备中…";
@@ -392,9 +431,6 @@ sealed class MirrorForm : Form
         _sweepTimer.Tick += (_, _) => Sweep();
         Deactivate += (_, _) => HidePopup();
     }
-
-    float ScaleF() => DeviceDpi / 96f;
-    int Px(int logical) => (int)Math.Round(logical * ScaleF());
 
     public void Toggle()
     {

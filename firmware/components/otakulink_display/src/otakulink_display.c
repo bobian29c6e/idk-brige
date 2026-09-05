@@ -51,6 +51,8 @@ static lv_obj_t *s_status_label;
 static lv_obj_t *s_detail_label;
 static bool s_backlight_pwm_ready;
 static otakulink_display_mode_t s_rendered_mode = (otakulink_display_mode_t)-1;
+static bool s_bridge_offline_visible;
+static char s_device_ip[16] = "0.0.0.0";
 static lv_obj_t *s_codex_image;
 static lv_obj_t *s_codex_status;
 static lv_obj_t *s_codex_quota;
@@ -632,6 +634,22 @@ static void build_page(otakulink_display_mode_t mode)
     s_rendered_mode = mode;
 }
 
+static void build_bridge_offline_page(void)
+{
+    reset_scene();
+    label(lv_scr_act(), "BRIDGE OFFLINE", &lv_font_montserrat_28,
+          lv_color_hex(0xFF453A), 0, 38, 480);
+    label(lv_scr_act(), "ESP IP", &lv_font_montserrat_14,
+          lv_color_hex(0x8E99A7), 0, 101, 480);
+    label(lv_scr_act(), s_device_ip, &lv_font_montserrat_28,
+          lv_color_hex(0x69D6A5), 0, 126, 480);
+    label(lv_scr_act(), "Enter this IP in Bridge", &lv_font_montserrat_14,
+          lv_color_hex(0xAAB5C2), 0, 190, 480);
+    s_bridge_offline_visible = true;
+    s_rendered_mode = (otakulink_display_mode_t)-1;
+    ESP_LOGW(TAG, "桥接离线，屏幕显示设备 IP=%s", s_device_ip);
+}
+
 static void format_speed(char *out, size_t size, int64_t bps)
 {
     if (bps >= 1000000) {
@@ -786,6 +804,16 @@ static void ingest_net_samples(const otakulink_state_snapshot_t *state)
 
 static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms, unsigned frame)
 {
+    if (otakulink_bridge_is_stale(now_ms, state->last_update_ms, state->has_update)) {
+        if (!s_bridge_offline_visible) {
+            build_bridge_offline_page();
+        }
+        return;
+    }
+    if (s_bridge_offline_visible) {
+        s_bridge_offline_visible = false;
+        s_rendered_mode = (otakulink_display_mode_t)-1;
+    }
     if (s_loaded_sprite_rev != state->sprite_rev) {
         reload_custom_sprites(state);
     }
@@ -1087,5 +1115,8 @@ void otakulink_display_set_network(const char *ssid, const char *ip, int rssi)
     snprintf(status, sizeof(status), "Wi-Fi connected");
     snprintf(detail, sizeof(detail), "%s  |  %s  |  %d dBm",
              ssid != NULL ? ssid : "", ip != NULL ? ip : "", rssi);
+    strlcpy(s_device_ip, ip != NULL && ip[0] != '\0' ? ip : "0.0.0.0",
+            sizeof(s_device_ip));
+    s_bridge_offline_visible = false;
     otakulink_display_show_boot(status, detail);
 }

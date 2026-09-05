@@ -320,10 +320,12 @@ sealed class StatusService
     {
         try
         {
-            var status = _codexLifecycleLoader?.Invoke() ?? ReadLatestCodexLifecycleStatus();
+            var status = _codexLifecycleLoader != null
+                ? _codexLifecycleLoader()
+                : ReadLatestCodexLifecycleStatus();
             lock (_lock)
             {
-                if (status != null) _liveCodexStatus = status;
+                _liveCodexStatus = status;
                 _codexLifecycleCheckedAt = Now();
             }
         }

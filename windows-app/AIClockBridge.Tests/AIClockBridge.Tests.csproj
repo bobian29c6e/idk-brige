@@ -22,6 +22,7 @@
     <Compile Include="../AIClockBridge/BridgeSnapshot.cs" Link="Production/BridgeSnapshot.cs" />
     <Compile Include="../AIClockBridge/Presentation.cs" Link="Production/Presentation.cs" />
     <Compile Include="../AIClockBridge/StatusParsing.cs" Link="Production/StatusParsing.cs" />
+    <Compile Include="../AIClockBridge/StatusService.cs" Link="Production/StatusService.cs" />
     <Compile Include="../AIClockBridge/SpriteFramePackage.cs" Link="Production/SpriteFramePackage.cs" />
     <Compile Include="../AIClockBridge/MusicAssetCodec.cs" Link="Production/MusicAssetCodec.cs" />
     <Compile Include="../AIClockBridge/CodexPetSettings.cs" Link="Production/CodexPetSettings.cs" />

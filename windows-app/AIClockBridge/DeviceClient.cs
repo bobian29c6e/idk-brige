@@ -351,6 +351,14 @@ static class DeviceClient
     /// Stamped on every device poll of our /status|/net|/music (see Program.cs).
     public static DateTime DevicePollAt = DateTime.MinValue;
 
+    public static bool IsCurrentDevicePolling(TimeSpan maxAge)
+    {
+        var host = BaseUrl?.Host ?? "";
+        return host.Length > 0
+            && LastSeenIp == host
+            && DateTime.UtcNow - DevicePollAt <= maxAge;
+    }
+
     static bool _healInFlight;
     static DateTime _lastHealAttempt = DateTime.MinValue;
 
@@ -371,7 +379,7 @@ static class DeviceClient
         {
             if (await AutoPair(_ => { }) == null) return;
             var info = await FetchInfo();
-            var myIp = LocalIPv4();
+            var myIp = LocalIPv4ForDevice(Host);
             if (myIp == null) return;
             var stale = info.LastUpdateS < 0 || info.LastUpdateS > 60;
             if (info.Bridge.Length == 0 || stale)
@@ -390,8 +398,37 @@ static class DeviceClient
         }
     }
 
-    /// LAN IPv4 of this PC — used for one-click "point the device's bridge at
-    /// this machine". Prefers an interface that has a default gateway.
+    /// LAN IPv4 used to reach the configured ESP. Asking the routing table
+    /// avoids accidentally publishing a Tailscale/VMware address to the clock.
+    public static string LocalIPv4ForDevice(string deviceHost)
+    {
+        var host = (deviceHost ?? "").Trim();
+        if (host.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || host.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Uri.TryCreate(host, UriKind.Absolute, out var uri)) host = uri.Host;
+        }
+        else
+        {
+            host = host.Split(':')[0];
+        }
+
+        if (!IPAddress.TryParse(host, out var target)
+            || target.AddressFamily != AddressFamily.InterNetwork) return LocalIPv4();
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Connect(new IPEndPoint(target, 80));
+            return (socket.LocalEndPoint as IPEndPoint)?.Address.ToString() ?? LocalIPv4();
+        }
+        catch
+        {
+            return LocalIPv4();
+        }
+    }
+
+    /// Fallback LAN IPv4 of this PC. Prefers an interface with a default
+    /// gateway; pairing should normally use LocalIPv4ForDevice instead.
     public static string LocalIPv4()
     {
         string best = null;

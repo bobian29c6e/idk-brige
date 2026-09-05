@@ -75,6 +75,7 @@ sealed class LatestFileTracker : IDisposable
     string _latestPath;
     DateTime _latestWrite = DateTime.MinValue;
     readonly Dictionary<string, DateTime> _observed = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, long> _observedLengths = new(StringComparer.OrdinalIgnoreCase);
     bool _scanned;
 
     public LatestFileTracker(string root, string filter)
@@ -99,10 +100,35 @@ sealed class LatestFileTracker : IDisposable
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
         DateTime write;
-        try { write = File.GetLastWriteTimeUtc(path); }
+        long length;
+        try
+        {
+            var info = new FileInfo(path);
+            write = info.LastWriteTimeUtc;
+            length = info.Length;
+        }
         catch { return; }
+        Observe(path, write, length);
+    }
+
+    internal void ObserveChange(string path)
+    {
+        long length;
+        try { length = new FileInfo(path).Length; }
+        catch { return; }
+        Observe(path, DateTime.UtcNow, length);
+    }
+
+    void Observe(string path, DateTime write, long length)
+    {
         lock (_lock)
         {
+            if (_observedLengths.TryGetValue(path, out var previousLength)
+                && previousLength != length)
+                write = DateTime.UtcNow;
+            _observedLengths[path] = length;
+            if (_observed.TryGetValue(path, out var observed) && observed > write)
+                write = observed;
             _observed[path] = write;
             if (write < _latestWrite) return;
             _latestWrite = write;
@@ -128,6 +154,7 @@ sealed class LatestFileTracker : IDisposable
         _latestPath = null;
         _latestWrite = DateTime.MinValue;
         _observed.Clear();
+        _observedLengths.Clear();
         if (Directory.Exists(_root))
         {
             try
@@ -136,9 +163,16 @@ sealed class LatestFileTracker : IDisposable
                     SearchOption.AllDirectories))
                 {
                     DateTime write;
-                    try { write = File.GetLastWriteTimeUtc(path); }
+                    long length;
+                    try
+                    {
+                        var info = new FileInfo(path);
+                        write = info.LastWriteTimeUtc;
+                        length = info.Length;
+                    }
                     catch { continue; }
                     _observed[path] = write;
+                    _observedLengths[path] = length;
                     if (write < _latestWrite) continue;
                     _latestWrite = write;
                     _latestPath = path;
@@ -179,8 +213,8 @@ sealed class LatestFileTracker : IDisposable
         }
     }
 
-    void OnChanged(object sender, FileSystemEventArgs args) => Observe(args.FullPath);
-    void OnRenamed(object sender, RenamedEventArgs args) => Observe(args.FullPath);
+    void OnChanged(object sender, FileSystemEventArgs args) => ObserveChange(args.FullPath);
+    void OnRenamed(object sender, RenamedEventArgs args) => ObserveChange(args.FullPath);
 
     public void Dispose()
     {

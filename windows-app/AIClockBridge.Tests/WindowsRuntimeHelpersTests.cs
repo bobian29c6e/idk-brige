@@ -87,4 +87,26 @@ public class WindowsRuntimeHelpersTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public void LatestFileTrackerKeepsChangeTimeWhenOpenFileMtimeIsStale()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"logs-{Guid.NewGuid():N}");
+        var path = Path.Combine(root, "session.tmp");
+        try
+        {
+            Directory.CreateDirectory(root);
+            File.WriteAllText(path, "initial");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-5));
+            using var tracker = new LatestFileTracker(root, "*.tmp");
+            tracker.LatestPath();
+
+            File.AppendAllText(path, "changed");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-5));
+            tracker.Observe(path);
+
+            Assert.Contains(path, tracker.RecentPaths(TimeSpan.FromSeconds(5)));
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }
