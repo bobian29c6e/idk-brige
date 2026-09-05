@@ -120,6 +120,7 @@ sealed class StatusService
     readonly Func<(ClaudeStatus Claude, CodexStatus Codex)> _baseStatusLoader;
     readonly Func<string> _codexLifecycleLoader;
     readonly LatestFileTracker _codexLifecycleFiles;
+    readonly Dictionary<string, (long Length, DateTime Write, double Day, int Tokens)> _codexTokenCache = new();
 
     /// Real OAuth quota (5h/weekly windows) merged into snapshots when set;
     /// log-derived values remain the fallback for offline use.
@@ -503,9 +504,10 @@ sealed class StatusService
         var todayStart = TodayStartEpoch();
         double lastMtime = 0;
         var activeFiles = new List<(string Path, double Mtime)>();
+        var tokensToday = 0;
 
-        // Session files keep their original date directory across midnight, so
-        // select today's activity by mtime instead of relying on the path date.
+        // Windows may keep mtime unchanged while Codex holds the log open.
+        // Count by record timestamps; cache unchanged files to avoid full rereads.
         if (Directory.Exists(_codexDir))
         {
             try
@@ -513,7 +515,21 @@ sealed class StatusService
                 foreach (var file in Directory.EnumerateFiles(_codexDir, "*.jsonl", SearchOption.AllDirectories))
                 {
                     _codexLifecycleFiles.Observe(file);
-                    var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero)
+                    var info = new FileInfo(file);
+                    var length = info.Length;
+                    var write = info.LastWriteTimeUtc;
+                    if (!_codexTokenCache.TryGetValue(file, out var cached)
+                        || cached.Length != length || cached.Write != write || cached.Day != todayStart)
+                    {
+                        var lines = ReadLines(file);
+                        if (lines != null)
+                        {
+                            cached = (length, write, todayStart, StatusParsing.CodexTokenDelta(lines, todayStart));
+                            _codexTokenCache[file] = cached;
+                        }
+                    }
+                    if (cached.Day == todayStart) tokensToday += cached.Tokens;
+                    var mtime = new DateTimeOffset(write, TimeSpan.Zero)
                         .ToUnixTimeMilliseconds() / 1000.0;
                     if (mtime > lastMtime) lastMtime = mtime;
                     if (mtime >= todayStart) activeFiles.Add((file, mtime));
@@ -525,7 +541,6 @@ sealed class StatusService
             }
         }
 
-        var tokensToday = 0;
         JsonElement? latestRateLimits = null;
         JsonDocument latestRateLimitsDoc = null;
         double latestRateLimitsTs = 0;
@@ -539,7 +554,6 @@ sealed class StatusService
             {
                 lifecycleStatuses.Add(StatusParsing.RecentCodexSessionStatus(lines));
             }
-            tokensToday += StatusParsing.CodexTokenDelta(lines, todayStart);
             foreach (var line in lines)
             {
                 if (!line.Contains("\"token_count\"")) continue;
