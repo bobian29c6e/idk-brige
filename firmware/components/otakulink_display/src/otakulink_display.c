@@ -32,12 +32,6 @@
 #define LCD_BACKLIGHT GPIO_NUM_1
 #define LCD_PIXEL_CLOCK_HZ (40 * 1000 * 1000)
 #define LCD_DRAW_ROWS 20
-#define NET_CHART_POINTS 120
-#define NET_QUEUE_SIZE 24
-#define MUSIC_COVER_W 128
-#define MUSIC_COVER_H 128
-#define MUSIC_TEXT_W 232
-#define MUSIC_TEXT_H 84
 
 static const char *TAG = "OTAKULINK_LCD";
 static esp_lcd_panel_io_handle_t s_io;
@@ -52,6 +46,10 @@ static lv_obj_t *s_detail_label;
 static bool s_backlight_pwm_ready;
 static otakulink_display_mode_t s_rendered_mode = (otakulink_display_mode_t)-1;
 static bool s_bridge_offline_visible;
+static lv_obj_t *s_recovery_hint;
+static lv_obj_t *s_bridge_detail;
+static uint32_t s_setup_seconds = 60;
+static bool s_setup_active;
 static char s_device_ip[16] = "0.0.0.0";
 static lv_obj_t *s_codex_image;
 static lv_obj_t *s_codex_status;
@@ -62,36 +60,10 @@ static lv_obj_t *s_codex_primary_quota_text;
 static lv_obj_t *s_codex_primary_reset;
 static lv_obj_t *s_codex_reset;
 static lv_obj_t *s_codex_tokens;
-static lv_obj_t *s_net_down;
-static lv_obj_t *s_net_up;
-static lv_obj_t *s_net_stats;
-static lv_obj_t *s_net_chart;
-static lv_chart_series_t *s_net_rx_series;
-static lv_chart_series_t *s_net_tx_series;
-static lv_coord_t s_net_rx_chart[NET_CHART_POINTS];
-static lv_coord_t s_net_tx_chart[NET_CHART_POINTS];
-static int64_t s_net_rx_history[NET_CHART_POINTS];
-static int64_t s_net_tx_history[NET_CHART_POINTS];
-static int64_t s_net_queue_rx[NET_QUEUE_SIZE];
-static int64_t s_net_queue_tx[NET_QUEUE_SIZE];
-static size_t s_net_queue_head;
-static size_t s_net_queue_count;
-static int64_t s_net_seq = -1;
-static lv_obj_t *s_music_title;
-static lv_obj_t *s_music_artist;
-static lv_obj_t *s_music_progress;
-static lv_obj_t *s_music_elapsed_label;
-static lv_obj_t *s_music_duration_label;
-static lv_obj_t *s_music_cover_image;
-static lv_obj_t *s_music_text_image;
 static lv_img_dsc_t s_codex_descriptor;
 static lv_img_dsc_t s_custom_codex_descriptor;
-static lv_img_dsc_t s_music_cover_descriptor;
-static lv_img_dsc_t s_music_text_descriptor;
 static uint8_t *s_custom_codex_data;
 static otakulink_sprite_frames_info_t s_custom_codex_info;
-static uint8_t *s_music_cover_data;
-static uint8_t *s_music_text_data;
 static uint32_t s_loaded_sprite_rev;
 static bool s_scene_started;
 
@@ -361,6 +333,8 @@ static lv_obj_t *label(lv_obj_t *parent, const char *text, const lv_font_t *font
 
 static void reset_scene(void)
 {
+    s_recovery_hint = NULL;
+    s_bridge_detail = NULL;
     lv_obj_clean(lv_scr_act());
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
     lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0);
@@ -373,19 +347,6 @@ static void reset_scene(void)
     s_codex_primary_reset = NULL;
     s_codex_reset = NULL;
     s_codex_tokens = NULL;
-    s_net_down = NULL;
-    s_net_up = NULL;
-    s_net_stats = NULL;
-    s_net_chart = NULL;
-    s_net_rx_series = NULL;
-    s_net_tx_series = NULL;
-    s_music_cover_image = NULL;
-    s_music_text_image = NULL;
-    s_music_title = NULL;
-    s_music_artist = NULL;
-    s_music_progress = NULL;
-    s_music_elapsed_label = NULL;
-    s_music_duration_label = NULL;
     s_status_label = NULL;
     s_detail_label = NULL;
 }
@@ -528,110 +489,21 @@ static void build_codex_page(void)
                            lv_color_hex(0xF5F7FA), 245, 229, 210);
 }
 
-static void build_net_page(void)
-{
-    reset_scene();
-    label(lv_scr_act(), "DOWNLOAD", &lv_font_montserrat_14, lv_color_hex(0x7F8A98), 12, 8, 180);
-    label(lv_scr_act(), "UPLOAD", &lv_font_montserrat_14, lv_color_hex(0x7F8A98), 288, 8, 180);
-    s_net_down = label(lv_scr_act(), "0 B/s", &lv_font_montserrat_28,
-                       lv_color_hex(0x69D6A5), 12, 25, 210);
-    s_net_up = label(lv_scr_act(), "0 B/s", &lv_font_montserrat_28,
-                     lv_color_hex(0xFFD166), 258, 25, 210);
-    s_net_chart = lv_chart_create(lv_scr_act());
-    lv_obj_set_pos(s_net_chart, 0, 68);
-    lv_obj_set_size(s_net_chart, 480, 168);
-    lv_chart_set_type(s_net_chart, LV_CHART_TYPE_LINE);
-    lv_chart_set_point_count(s_net_chart, 120);
-    lv_chart_set_range(s_net_chart, LV_CHART_AXIS_PRIMARY_Y, 0, 100);
-    lv_obj_set_style_bg_color(s_net_chart, lv_color_black(), 0);
-    lv_obj_set_style_border_width(s_net_chart, 0, 0);
-    lv_obj_set_style_line_color(s_net_chart, lv_color_hex(0x28313B), LV_PART_MAIN);
-    lv_obj_set_style_size(s_net_chart, 0, LV_PART_INDICATOR);
-    s_net_rx_series = lv_chart_add_series(s_net_chart, lv_color_hex(0x69D6A5), LV_CHART_AXIS_PRIMARY_Y);
-    s_net_tx_series = lv_chart_add_series(s_net_chart, lv_color_hex(0xFFD166), LV_CHART_AXIS_PRIMARY_Y);
-    lv_chart_set_ext_y_array(s_net_chart, s_net_rx_series, s_net_rx_chart);
-    lv_chart_set_ext_y_array(s_net_chart, s_net_tx_series, s_net_tx_chart);
-    s_net_stats = label(lv_scr_act(), "CPU --   MEM --", &lv_font_montserrat_14,
-                        lv_color_hex(0xAAB5C2), 0, 244, 480);
-}
-
-static void build_music_page(void)
-{
-    reset_scene();
-    lv_obj_t *now_playing = label(lv_scr_act(), "NOW PLAYING", &lv_font_montserrat_14,
-                                  lv_color_hex(0x69D6A5), 20, 14, 180);
-    lv_obj_set_style_text_align(now_playing, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_t *cover = lv_obj_create(lv_scr_act());
-    lv_obj_set_pos(cover, 20, 45);
-    lv_obj_set_size(cover, 184, 184);
-    lv_obj_set_style_bg_color(cover, lv_color_black(), 0);
-    lv_obj_set_style_border_width(cover, 1, 0);
-    lv_obj_set_style_border_color(cover, lv_color_hex(0x303842), 0);
-    lv_obj_set_style_radius(cover, 0, 0);
-    label(cover, "MUSIC", &lv_font_montserrat_20, lv_color_hex(0x7F8A98), 0, 80, 184);
-    s_music_cover_image = lv_img_create(lv_scr_act());
-    lv_obj_set_pos(s_music_cover_image, 48, 73);
-    lv_img_set_zoom(s_music_cover_image, 368);
-    if (s_music_cover_descriptor.data != NULL) {
-        lv_img_set_src(s_music_cover_image, &s_music_cover_descriptor);
-    } else {
-        lv_obj_add_flag(s_music_cover_image, LV_OBJ_FLAG_HIDDEN);
-    }
-    s_music_title = label(lv_scr_act(), "No music", &lv_font_montserrat_20,
-                          lv_color_hex(0xF5F7FA), 224, 45, 232);
-    lv_obj_set_style_text_align(s_music_title, LV_TEXT_ALIGN_LEFT, 0);
-    s_music_artist = label(lv_scr_act(), "", &lv_font_montserrat_14,
-                           lv_color_hex(0xAAB5C2), 224, 126, 232);
-    lv_obj_set_style_text_align(s_music_artist, LV_TEXT_ALIGN_LEFT, 0);
-    s_music_text_image = lv_img_create(lv_scr_act());
-    lv_obj_set_pos(s_music_text_image, 224, 45);
-    if (s_music_text_descriptor.data != NULL) {
-        lv_img_set_src(s_music_text_image, &s_music_text_descriptor);
-        lv_obj_add_flag(s_music_title, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_music_artist, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(s_music_text_image, LV_OBJ_FLAG_HIDDEN);
-    }
-    s_music_progress = lv_bar_create(lv_scr_act());
-    lv_obj_set_pos(s_music_progress, 224, 195);
-    lv_obj_set_size(s_music_progress, 232, 8);
-    lv_bar_set_range(s_music_progress, 0, 1000);
-    lv_obj_set_style_bg_color(s_music_progress, lv_color_hex(0x303842), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_music_progress, lv_color_hex(0x69D6A5), LV_PART_INDICATOR);
-    lv_obj_set_style_radius(s_music_progress, 4, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_music_progress, 4, LV_PART_INDICATOR);
-    s_music_elapsed_label = label(lv_scr_act(), "0:00", &lv_font_montserrat_14,
-                                  lv_color_hex(0xAAB5C2), 224, 212, 90);
-    lv_obj_set_style_text_align(s_music_elapsed_label, LV_TEXT_ALIGN_LEFT, 0);
-    s_music_duration_label = label(lv_scr_act(), "0:00", &lv_font_montserrat_14,
-                                   lv_color_hex(0xAAB5C2), 366, 212, 90);
-    lv_obj_set_style_text_align(s_music_duration_label, LV_TEXT_ALIGN_RIGHT, 0);
-}
-
-static bool text_is_ascii(const char *text)
-{
-    if (text == NULL) {
-        return true;
-    }
-    while (*text != '\0') {
-        if ((unsigned char)*text >= 0x80) {
-            return false;
-        }
-        ++text;
-    }
-    return true;
-}
-
 static void build_page(otakulink_display_mode_t mode)
 {
-    if (mode == OTAKULINK_MODE_CODEX) {
-        build_codex_page();
-    } else if (mode == OTAKULINK_MODE_NET) {
-        build_net_page();
-    } else if (mode == OTAKULINK_MODE_MUSIC) {
-        build_music_page();
-    }
+    build_codex_page();
     s_rendered_mode = mode;
+}
+
+static void update_recovery_hint(void)
+{
+    if (s_recovery_hint == NULL) return;
+    if (s_setup_active) {
+        lv_label_set_text(s_recovery_hint, "AI-Clock-Setup\nOpen " OTAKULINK_SETUP_URL);
+    } else {
+        lv_label_set_text_fmt(s_recovery_hint, "AP starts in %lus\nEnter this IP in Bridge",
+                              (unsigned long)s_setup_seconds);
+    }
 }
 
 static void build_bridge_offline_page(void)
@@ -639,26 +511,18 @@ static void build_bridge_offline_page(void)
     reset_scene();
     label(lv_scr_act(), "BRIDGE OFFLINE", &lv_font_montserrat_28,
           lv_color_hex(0xFF453A), 0, 38, 480);
+    s_bridge_detail = label(lv_scr_act(), "", &lv_font_montserrat_14,
+          lv_color_hex(0xAAB5C2), 0, 77, 480);
     label(lv_scr_act(), "ESP IP", &lv_font_montserrat_14,
           lv_color_hex(0x8E99A7), 0, 101, 480);
     label(lv_scr_act(), s_device_ip, &lv_font_montserrat_28,
           lv_color_hex(0x69D6A5), 0, 126, 480);
-    label(lv_scr_act(), "Enter this IP in Bridge", &lv_font_montserrat_14,
-          lv_color_hex(0xAAB5C2), 0, 190, 480);
+    s_recovery_hint = label(lv_scr_act(), "", &lv_font_montserrat_14,
+          lv_color_hex(0xAAB5C2), 0, 184, 480);
+    update_recovery_hint();
     s_bridge_offline_visible = true;
     s_rendered_mode = (otakulink_display_mode_t)-1;
     ESP_LOGW(TAG, "桥接离线，屏幕显示设备 IP=%s", s_device_ip);
-}
-
-static void format_speed(char *out, size_t size, int64_t bps)
-{
-    if (bps >= 1000000) {
-        snprintf(out, size, "%.1f MB/s", (double)bps / 1000000.0);
-    } else if (bps >= 1000) {
-        snprintf(out, size, "%.0f KB/s", (double)bps / 1000.0);
-    } else {
-        snprintf(out, size, "%lld B/s", (long long)bps);
-    }
 }
 
 static void format_reset(char *out, size_t size, int minutes)
@@ -753,60 +617,22 @@ static void render_agent(lv_obj_t *status_label, lv_obj_t *primary_quota_bar,
     }
 }
 
-static void ingest_net_samples(const otakulink_state_snapshot_t *state)
-{
-    if (state->net_sample_count == NET_CHART_POINTS && state->net_seq != s_net_seq) {
-        memcpy(s_net_rx_history, state->net_rx_samples, sizeof(s_net_rx_history));
-        memcpy(s_net_tx_history, state->net_tx_samples, sizeof(s_net_tx_history));
-        s_net_queue_head = 0;
-        s_net_queue_count = 0;
-        s_net_seq = state->net_seq;
-    } else {
-    size_t fresh = otakulink_net_fresh_sample_count(
-        s_net_seq, state->net_seq, state->net_sample_count);
-    size_t first = state->net_sample_count - fresh;
-    for (size_t i = first; i < state->net_sample_count; ++i) {
-        if (s_net_queue_count >= NET_QUEUE_SIZE) {
-            break;
-        }
-        size_t tail = (s_net_queue_head + s_net_queue_count) % NET_QUEUE_SIZE;
-        s_net_queue_rx[tail] = state->net_rx_samples[i];
-        s_net_queue_tx[tail] = state->net_tx_samples[i];
-        ++s_net_queue_count;
-    }
-    if (state->net_seq >= 0) {
-        s_net_seq = state->net_seq;
-    }
-    if (s_net_queue_count == 0) {
-        return;
-    }
-    memmove(s_net_rx_history, s_net_rx_history + 1,
-            sizeof(s_net_rx_history[0]) * (NET_CHART_POINTS - 1));
-    memmove(s_net_tx_history, s_net_tx_history + 1,
-            sizeof(s_net_tx_history[0]) * (NET_CHART_POINTS - 1));
-    s_net_rx_history[NET_CHART_POINTS - 1] = s_net_queue_rx[s_net_queue_head];
-    s_net_tx_history[NET_CHART_POINTS - 1] = s_net_queue_tx[s_net_queue_head];
-    s_net_queue_head = (s_net_queue_head + 1) % NET_QUEUE_SIZE;
-    --s_net_queue_count;
-    }
-
-    int64_t peak = 10240;
-    for (size_t i = 0; i < NET_CHART_POINTS; ++i) {
-        if (s_net_rx_history[i] > peak) peak = s_net_rx_history[i];
-        if (s_net_tx_history[i] > peak) peak = s_net_tx_history[i];
-    }
-    for (size_t i = 0; i < NET_CHART_POINTS; ++i) {
-        s_net_rx_chart[i] = (lv_coord_t)(s_net_rx_history[i] * 100 / peak);
-        s_net_tx_chart[i] = (lv_coord_t)(s_net_tx_history[i] * 100 / peak);
-    }
-    lv_chart_refresh(s_net_chart);
-}
-
 static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms, unsigned frame)
 {
     if (otakulink_bridge_is_stale(now_ms, state->last_update_ms, state->has_update)) {
         if (!s_bridge_offline_visible) {
             build_bridge_offline_page();
+        }
+        if (s_bridge_detail) {
+            const char *reason = !state->bridge[0] ? "Bridge not set" :
+                !strcmp(state->bridge_error, "connect") ? "TCP connect failed" :
+                !strcmp(state->bridge_error, "timeout") ? "Response timeout" :
+                !strcmp(state->bridge_error, "json") ? "Invalid data" :
+                state->bridge_error[0] ? state->bridge_error : "Waiting";
+            char detail[128];
+            snprintf(detail, sizeof(detail), "%s  %s", reason, state->bridge);
+            if (strcmp(lv_label_get_text(s_bridge_detail), detail))
+                lv_label_set_text(s_bridge_detail, detail);
         }
         return;
     }
@@ -832,49 +658,6 @@ static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms
                  s_codex_quota, s_codex_quota_text, s_codex_reset,
                  s_codex_tokens, &state->codex);
 
-    if (state->mode == OTAKULINK_MODE_NET && s_net_chart != NULL) {
-        char down[32];
-        char up[32];
-        char stats[48];
-        format_speed(down, sizeof(down), state->net_rx_bps);
-        format_speed(up, sizeof(up), state->net_tx_bps);
-        snprintf(stats, sizeof(stats), "CPU %s%d%%   MEM %s%d%%",
-                 state->net_cpu_pct < 0 ? "-" : "", state->net_cpu_pct < 0 ? 0 : state->net_cpu_pct,
-                 state->net_mem_pct < 0 ? "-" : "", state->net_mem_pct < 0 ? 0 : state->net_mem_pct);
-        lv_label_set_text(s_net_down, down);
-        lv_label_set_text(s_net_up, up);
-        lv_label_set_text(s_net_stats, stats);
-        ingest_net_samples(state);
-    }
-    if (state->mode == OTAKULINK_MODE_MUSIC && s_music_title != NULL) {
-        bool bitmap_text = s_music_text_descriptor.data != NULL;
-        if (bitmap_text) {
-            lv_obj_add_flag(s_music_title, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_music_artist, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            const char *fallback_title = state->music_title[0] == '\0'
-                                             ? "No music"
-                                             : text_is_ascii(state->music_title)
-                                                   ? state->music_title
-                                                   : "Loading track...";
-            lv_label_set_text(s_music_title, fallback_title);
-            lv_label_set_text(s_music_artist,
-                              text_is_ascii(state->music_artist) ? state->music_artist : "");
-            lv_obj_clear_flag(s_music_title, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_music_artist, LV_OBJ_FLAG_HIDDEN);
-        }
-        int progress = state->music_duration > 0
-                           ? state->music_elapsed * 1000 / state->music_duration
-                           : 0;
-        lv_bar_set_value(s_music_progress, progress < 0 ? 0 : (progress > 1000 ? 1000 : progress),
-                         LV_ANIM_OFF);
-        char elapsed[16];
-        char duration[16];
-        lv_label_set_text(s_music_elapsed_label,
-                          otakulink_format_media_time(elapsed, sizeof(elapsed), state->music_elapsed));
-        lv_label_set_text(s_music_duration_label,
-                          otakulink_format_media_time(duration, sizeof(duration), state->music_duration));
-    }
 }
 
 static void scene_task(void *argument)
@@ -1026,76 +809,6 @@ esp_err_t otakulink_display_set_brightness(int level)
     return ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
-static esp_err_t set_music_bitmap(const uint8_t *rgb565, size_t size,
-                                  size_t expected_size, uint16_t width, uint16_t height,
-                                  uint8_t **storage, lv_img_dsc_t *descriptor,
-                                  lv_obj_t **image, const char *name)
-{
-    if ((rgb565 == NULL && size != 0) ||
-        (rgb565 != NULL && size != expected_size)) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    uint8_t *copy = NULL;
-    if (rgb565 != NULL) {
-        copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (copy == NULL) {
-            return ESP_ERR_NO_MEM;
-        }
-        memcpy(copy, rgb565, size);
-    }
-    if (s_lvgl_lock == NULL ||
-        xSemaphoreTakeRecursive(s_lvgl_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        free(copy);
-        return ESP_ERR_TIMEOUT;
-    }
-    lv_img_cache_invalidate_src(descriptor);
-    free(*storage);
-    *storage = copy;
-    memset(descriptor, 0, sizeof(*descriptor));
-    if (copy != NULL) {
-        descriptor->header.always_zero = 0;
-        descriptor->header.cf = LV_IMG_CF_TRUE_COLOR;
-        descriptor->header.w = width;
-        descriptor->header.h = height;
-        descriptor->data_size = (uint32_t)size;
-        descriptor->data = copy;
-        if (*image != NULL) {
-            lv_img_set_src(*image, descriptor);
-            lv_obj_clear_flag(*image, LV_OBJ_FLAG_HIDDEN);
-        }
-    } else if (*image != NULL) {
-        lv_obj_add_flag(*image, LV_OBJ_FLAG_HIDDEN);
-    }
-    if (image == &s_music_text_image && s_music_title != NULL && s_music_artist != NULL) {
-        if (copy != NULL) {
-            lv_obj_add_flag(s_music_title, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_music_artist, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_clear_flag(s_music_title, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_music_artist, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    xSemaphoreGiveRecursive(s_lvgl_lock);
-    ESP_LOGI(TAG, "%s%s", name, copy != NULL ? "已更新" : "已清除");
-    return ESP_OK;
-}
-
-esp_err_t otakulink_display_set_music_cover(const uint8_t *rgb565, size_t size)
-{
-    return set_music_bitmap(rgb565, size, MUSIC_COVER_W * MUSIC_COVER_H * 2,
-                            MUSIC_COVER_W, MUSIC_COVER_H,
-                            &s_music_cover_data, &s_music_cover_descriptor,
-                            &s_music_cover_image, "音乐封面");
-}
-
-esp_err_t otakulink_display_set_music_text(const uint8_t *rgb565, size_t size)
-{
-    return set_music_bitmap(rgb565, size, MUSIC_TEXT_W * MUSIC_TEXT_H * 2,
-                            MUSIC_TEXT_W, MUSIC_TEXT_H,
-                            &s_music_text_data, &s_music_text_descriptor,
-                            &s_music_text_image, "音乐文字");
-}
-
 void otakulink_display_show_boot(const char *status, const char *detail)
 {
     if (s_lvgl_lock == NULL || s_status_label == NULL || s_detail_label == NULL) {
@@ -1119,4 +832,16 @@ void otakulink_display_set_network(const char *ssid, const char *ip, int rssi)
             sizeof(s_device_ip));
     s_bridge_offline_visible = false;
     otakulink_display_show_boot(status, detail);
+}
+
+void otakulink_display_set_recovery(uint32_t seconds, bool hotspot_active)
+{
+    if (s_lvgl_lock != NULL && xSemaphoreTakeRecursive(s_lvgl_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (s_setup_seconds != seconds || s_setup_active != hotspot_active) {
+            s_setup_seconds = seconds;
+            s_setup_active = hotspot_active;
+            update_recovery_hint();
+        }
+        xSemaphoreGiveRecursive(s_lvgl_lock);
+    }
 }

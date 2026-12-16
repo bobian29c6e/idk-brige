@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Host checks of real handlers with fake Wi-Fi/HTTP/SD boundaries; no device I/O.
+
+Uses IDF_PATH (or ~/esp/esp-idf) for the SDK's actual query parser.
+--source-root can point to a pre-fix firmware copy to confirm regression failures.
+"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def function(path, signature):
+    text = path.read_text()
+    start = text.index(signature)
+    # These top-level C functions end with an unindented closing brace.
+    end = text.index("\n}", start) + 2
+    return text[start:end]
+
+
+STUBS = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include "otakulink_core.h"
+#include "otakulink_log_policy.h"
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_ARG 1
+#define ESP_ERR_HTTPD_RESULT_TRUNC 2
+#define ESP_ERR_NOT_FOUND 3
+#define ESP_ERR_TIMEOUT 4
+#define ESP_ERR_INVALID_SIZE 5
+#define HTTPD_400_BAD_REQUEST 400
+#define HTTPD_404_NOT_FOUND 404
+#define HTTPD_500_INTERNAL_SERVER_ERROR 500
+#define HTTPD_RESP_USE_STRLEN -1
+#define ESP_LOGD(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_RETURN_ON_ERROR(expr, ...) do { int e = (expr); if (e != ESP_OK) return e; } while (0)
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define taskENTER_CRITICAL(x) ((void)0)
+#define taskEXIT_CRITICAL(x) ((void)0)
+#define WIFI_AUTH_OPEN 0
+#define WIFI_AUTH_WPA2_PSK 2
+#define WIFI_MODE_APSTA 3
+#define WIFI_MODE_STA 1
+#define WIFI_IF_STA 0
+/* Match the SDK's fixed-width STA SSID field: no extra terminator byte. */
+typedef struct {
+    struct {
+        uint8_t ssid[32], password[64];
+        struct { int authmode; } threshold;
+        struct { bool capable, required; } pmf_cfg;
+    } sta;
+} wifi_config_t;
+static wifi_config_t applied;
+static int config_calls;
+static struct { char ssid[33]; bool connected; int rssi; } s_info;
+static int esp_wifi_set_mode(int mode) { (void)mode; return ESP_OK; }
+static int esp_wifi_set_config(int iface, wifi_config_t *config) {
+    (void)iface; applied = *config; config_calls++; return ESP_OK;
+}
+typedef struct { size_t content_len, offset; const char *body; } httpd_req_t;
+static int response_status, credentials_calls;
+static char saved_ssid[33], saved_password[64];
+static void log_setup_request(httpd_req_t *req, const char *stage) { (void)req; (void)stage; }
+static int httpd_req_recv(httpd_req_t *req, char *out, size_t size) {
+    size_t n = MIN(size, 7); /* Exercise partial receives. */
+    memcpy(out, req->body + req->offset, n); req->offset += n; return (int)n;
+}
+static int otakulink_network_set_credentials(const char *ssid, const char *password) {
+    if (!otakulink_wifi_credentials_valid(ssid, password)) return ESP_ERR_INVALID_ARG;
+    credentials_calls++; strlcpy(saved_ssid, ssid, sizeof(saved_ssid));
+    strlcpy(saved_password, password, sizeof(saved_password)); return ESP_OK;
+}
+static int httpd_resp_send_err(httpd_req_t *req, int status, const char *message) {
+    (void)req; (void)message; response_status = status; return ESP_OK;
+}
+static void httpd_resp_set_type(httpd_req_t *req, const char *type) { (void)req; (void)type; }
+static void httpd_resp_set_hdr(httpd_req_t *req, const char *key, const char *value) {
+    (void)req; (void)key; (void)value;
+}
+static int httpd_resp_send(httpd_req_t *req, const char *body, int size) {
+    (void)req; (void)body; (void)size; return ESP_OK;
+}
+#define pdMS_TO_TICKS(x) (x)
+#define pdTRUE 1
+#define portMAX_DELAY 99999
+#define LOG_DIR "/stub/never-accessed"
+static int s_lock, lock_depth;
+static bool s_mounted = true;
+static char s_download[64];
+static int finished, close_calls, seek_calls, fail_at;
+static long file_length;
+static size_t bytes_sent;
+static int xSemaphoreTake(int lock, int wait) {
+    (void)lock; (void)wait; assert(lock_depth == 0); lock_depth++; return pdTRUE;
+}
+static void xSemaphoreGive(int lock) { (void)lock; assert(lock_depth == 1); lock_depth--; }
+static int busy_response(httpd_req_t *req) { (void)req; return ESP_FAIL; }
+static int httpd_req_get_url_query_str(httpd_req_t *req, char *out, size_t size) {
+    (void)req; strlcpy(out, "name=log-20261126-abcdef01-0000.txt", size); return ESP_OK;
+}
+static int httpd_resp_send_chunk(httpd_req_t *req, const char *body, size_t size) {
+    (void)req; assert(lock_depth == 0);
+    if (!body && !size) finished++;
+    else { assert(s_download[0]); bytes_sent += size; }
+    return ESP_OK;
+}
+static FILE *mock_fopen(const char *path, const char *mode) {
+    (void)path; (void)mode; return (FILE *)(uintptr_t)1;
+}
+static int mock_fseek(FILE *file, long offset, int mode) {
+    (void)file; (void)offset; seek_calls++;
+    return (fail_at == 1 && mode == SEEK_END) || (fail_at == 3 && mode == SEEK_SET) ? -1 : 0;
+}
+static long mock_ftell(FILE *file) { (void)file; return fail_at == 2 ? -1 : file_length; }
+static void mock_rewind(FILE *file) { (void)mock_fseek(file, 0, SEEK_SET); }
+static int mock_fclose(FILE *file) { (void)file; close_calls++; return 0; }
+static size_t mock_fread(void *buffer, size_t size, size_t count, FILE *file) {
+    (void)file; assert(lock_depth == 1); assert(s_download[0]);
+    memset(buffer, 'x', size * count); return count;
+}
+#define fopen mock_fopen
+#define fseek mock_fseek
+#define ftell mock_ftell
+#define rewind mock_rewind
+#define fclose mock_fclose
+#define fread mock_fread
+'''
+
+CHECKS = r'''
+static void check_form(void) {
+    char value[64];
+    assert(form_value("ssid=%E5%AE%9E%E9%AA%8C%E5%AE%A4%E7%BD%91%E7%BB%9C", "ssid", value, 33) == ESP_OK);
+    assert(!strcmp(value, "实验室网络"));
+    assert(form_value("password=a%26b%2Bc%25d%3De", "password", value, 64) == ESP_OK);
+    assert(!strcmp(value, "a&b+c%d=e"));
+    assert(form_value("host=192.168.1.2%3A8765", "host", value, 64) == ESP_OK);
+    assert(!strcmp(value, "192.168.1.2:8765"));
+    assert(form_value("mode=codex", "mode", value, 16) == ESP_OK);
+    assert(form_value("level=100", "level", value, 8) == ESP_OK);
+    assert(form_value("ssid=My+WiFi", "ssid", value, 33) == ESP_OK && !strcmp(value, "My WiFi"));
+    assert(form_value("ssid=%GG", "ssid", value, 33) != ESP_OK);
+    assert(form_value("ssid=%2", "ssid", value, 33) != ESP_OK);
+    assert(form_value("ssid=%00", "ssid", value, 33) != ESP_OK);
+    assert(form_value("ssid=test", "password", value, 64) == ESP_ERR_NOT_FOUND);
+    char body[400] = "ssid=";
+    for (int i = 0; i < 32; i++) strcat(body, "%61");
+    strcat(body, "&password=");
+    for (int i = 0; i < 63; i++) strcat(body, "%62");
+    assert(strlen(body) == 300);
+    httpd_req_t req = {.content_len = strlen(body), .body = body};
+    assert(wifi_handler(&req) == ESP_OK && response_status == 0 && credentials_calls == 1);
+    assert(strlen(saved_ssid) == 32 && strlen(saved_password) == 63);
+    strcat(body, "%62");
+    assert(form_value(body, "password", value, 64) != ESP_OK);
+    assert(form_value("ssid=123456789012345678901234567890123", "ssid", value, 33) != ESP_OK);
+    puts("PASS form: Unicode, escapes, partial body, 300-byte body, limits, invalid encodings, sibling callers");
+}
+static void check_ssid(void) {
+    const char *ssid = "12345678901234567890123456789012";
+    assert(configure_station(ssid, "password123", false) == ESP_OK);
+    assert(memcmp(applied.sta.ssid, ssid, 32) == 0);
+    assert(!strcmp((char *)applied.sta.password, "password123"));
+    assert(!strcmp(s_info.ssid, ssid));
+    assert(configure_station("short", "", true) == ESP_OK);
+    assert(!strcmp((char *)applied.sta.ssid, "short") && applied.sta.ssid[31] == 0);
+    int calls = config_calls;
+    assert(configure_station("123456789012345678901234567890123", "password123", false) == ESP_ERR_INVALID_ARG);
+    assert(configure_station(NULL, "password123", false) == ESP_ERR_INVALID_ARG);
+    assert(config_calls == calls);
+    puts("PASS SSID: all 32 bytes reach driver, short/open SSID works, invalid input never reaches driver");
+}
+static void check_logs(void) {
+    httpd_req_t req = {0};
+    for (int scenario = 0; scenario < 5; scenario++) {
+        fail_at = scenario < 4 ? scenario : 0;
+        file_length = scenario == 4 ? 0 : 2050;
+        response_status = finished = close_calls = seek_calls = 0; bytes_sent = 0;
+        assert(file_handler(&req) == ESP_OK);
+        assert(close_calls == 1 && lock_depth == 0 && s_download[0] == 0);
+        if (fail_at) assert(response_status == 500 && finished == 0 && bytes_sent == 0);
+        else assert(response_status == 0 && finished == 1 && bytes_sent == (size_t)file_length);
+    }
+    /* Retain this fake only to compile the pre-fix handler for the red check. */
+    (void)mock_rewind;
+    puts("PASS logs: seek-end/tell/seek-start failures return 500, all cleanup runs, empty and chunked downloads work");
+}
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    if (!strcmp(argv[1], "form")) check_form();
+    else if (!strcmp(argv[1], "ssid")) check_ssid();
+    else if (!strcmp(argv[1], "logs")) check_logs();
+    else return 2;
+}
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[2])
+    args = parser.parse_args()
+    root = args.source_root
+    sdk = Path(os.environ.get("IDF_PATH", str(Path.home() / "esp/esp-idf")))
+    http = root / "main/http_api.c"
+    pieces = [STUBS]
+    for path, signature in [
+        (sdk / "components/esp_http_server/src/httpd_parse.c", "esp_err_t httpd_query_key_value("),
+        (http, "static esp_err_t read_form_body("),
+        (http, "static esp_err_t form_value("),
+        (http, "static esp_err_t wifi_handler("),
+        (root / "components/otakulink_network/src/otakulink_network.c", "static esp_err_t configure_station("),
+        (root / "components/otakulink_logs/otakulink_logs.c", "static esp_err_t file_handler("),
+    ]:
+        pieces.append(function(path, signature))
+    pieces.append(CHECKS)
+    with tempfile.TemporaryDirectory(prefix="otakulink-io-") as directory:
+        source = Path(directory) / "checks.c"
+        binary = Path(directory) / "checks"
+        source.write_text("\n".join(pieces))
+        subprocess.run([
+            "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+            "-I" + str(root / "components/otakulink_core/include"),
+            "-I" + str(root / "components/otakulink_logs/include"),
+            str(source), str(root / "components/otakulink_core/src/otakulink_core.c"), "-o", str(binary),
+        ], check=True)
+        failed = [name for name in ("form", "ssid", "logs")
+                  if subprocess.run([str(binary), name]).returncode != 0]
+        if failed:
+            raise SystemExit("FAILED: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()

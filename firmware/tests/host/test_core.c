@@ -1,12 +1,11 @@
 #include "otakulink_core.h"
 
 #include <assert.h>
+#include <arpa/inet.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-_Static_assert(sizeof(otakulink_music_asset_state_t) <= 96,
-               "music asset task state must stay stack-safe");
 
 static void test_display_mode_rejects_removed_and_unknown_modes(void)
 {
@@ -16,35 +15,12 @@ static void test_display_mode_rejects_removed_and_unknown_modes(void)
     assert(mode == OTAKULINK_MODE_CODEX);
     assert(!otakulink_display_mode_parse("claude", &mode));
     assert(!otakulink_display_mode_parse("dual", &mode));
-    assert(otakulink_display_mode_parse("net", &mode));
-    assert(mode == OTAKULINK_MODE_NET);
-    assert(otakulink_display_mode_parse("music", &mode));
-    assert(mode == OTAKULINK_MODE_MUSIC);
+    assert(!otakulink_display_mode_parse("net", &mode));
+    assert(!otakulink_display_mode_parse("music", &mode));
     assert(!otakulink_display_mode_parse("auto", &mode));
     assert(!otakulink_display_mode_parse("stock", &mode));
     assert(!otakulink_display_mode_parse("", &mode));
     assert(!otakulink_display_mode_parse(NULL, &mode));
-}
-
-static void test_music_mode_uses_fast_bridge_poll(void)
-{
-    assert(otakulink_bridge_poll_delay_ms(OTAKULINK_MODE_MUSIC) == 500);
-    assert(otakulink_bridge_poll_delay_ms(OTAKULINK_MODE_CODEX) == 1000);
-}
-
-static void test_music_assets_prefetch_in_every_display_mode(void)
-{
-    assert(otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                            20000, 10000, true));
-    assert(otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                            20000, 19999, true));
-    assert(!otakulink_music_prefetch_enabled(false, "192.168.1.110:8765",
-                                             20000, 19999, true));
-    assert(!otakulink_music_prefetch_enabled(true, "", 20000, 19999, true));
-    assert(!otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                             20001, 10000, true));
-    assert(!otakulink_music_prefetch_enabled(true, "192.168.1.110:8765",
-                                             20000, 10000, false));
 }
 
 static void test_bridge_becomes_stale_only_after_ten_seconds(void)
@@ -181,7 +157,8 @@ static void test_captive_dns_reply_points_to_setup_page(void)
         0x03, 'c', 'o', 'm', 0x00,
         0x00, 0x01, 0x00, 0x01,
     };
-    const uint8_t ip[] = {192, 168, 4, 1};
+    uint8_t ip[4];
+    assert(inet_pton(AF_INET, OTAKULINK_SETUP_IP, ip) == 1);
     uint8_t reply[64] = {0};
     size_t reply_size = otakulink_dns_build_a_reply(
         query, sizeof(query), reply, sizeof(reply), ip);
@@ -196,6 +173,30 @@ static void test_captive_dns_reply_points_to_setup_page(void)
     assert(otakulink_dns_build_a_reply(query, 8, reply, sizeof(reply), ip) == 0);
     assert(otakulink_dns_build_a_reply(query, sizeof(query), reply,
                                        sizeof(query), ip) == 0);
+
+    uint8_t other_query[sizeof(query)];
+    memcpy(other_query, query, sizeof(query));
+    const uint8_t types[] = {28, 65, 12, 13, 11, 2, 5, 6};
+    for (size_t i = 0; i < sizeof(types); ++i) {
+        other_query[sizeof(query) - 3] = types[i];
+        reply_size = otakulink_dns_build_a_reply(
+            other_query, sizeof(other_query), reply, sizeof(other_query), ip);
+        assert(reply_size == sizeof(other_query));
+        assert(reply[0] == query[0] && reply[1] == query[1]);
+        assert(reply[2] == 0x81 && reply[3] == 0x80);
+        assert(reply[6] == 0 && reply[7] == 0);
+        assert(reply[8] == 0 && reply[9] == 0 && reply[10] == 0 && reply[11] == 0);
+        assert(memcmp(reply + 12, other_query + 12, sizeof(query) - 12) == 0);
+        assert(otakulink_dns_build_a_reply(other_query, sizeof(other_query), reply,
+                                           sizeof(other_query) - 1, ip) == 0);
+    }
+    other_query[2] = 0x81; // Never answer a DNS response.
+    assert(otakulink_dns_build_a_reply(other_query, sizeof(other_query), reply,
+                                       sizeof(reply), ip) == 0);
+    other_query[2] = 0x01;
+    other_query[12] = 0xc0; // Compressed questions are not supported.
+    assert(otakulink_dns_build_a_reply(other_query, sizeof(other_query), reply,
+                                       sizeof(reply), ip) == 0);
 }
 
 static void test_multipart_gif_extracts_only_the_file_payload(void)
@@ -233,51 +234,12 @@ static void test_remaining_quota_converts_and_clamps_used_percent(void)
     assert(otakulink_remaining_quota_pct(-1.0) == -1.0);
 }
 
-static void test_net_tail_consumes_only_unseen_samples(void)
-{
-    assert(otakulink_net_fresh_sample_count(-1, 100, 12) == 8);
-    assert(otakulink_net_fresh_sample_count(96, 100, 12) == 4);
-    assert(otakulink_net_fresh_sample_count(80, 100, 12) == 12);
-    assert(otakulink_net_fresh_sample_count(100, 100, 12) == 0);
-    assert(otakulink_net_fresh_sample_count(101, 100, 12) == 0);
-}
-
 static void test_token_count_uses_adaptive_units(void)
 {
     char text[16];
     assert(strcmp(otakulink_format_token_count(text, sizeof(text), 864), "864") == 0);
     assert(strcmp(otakulink_format_token_count(text, sizeof(text), 17591), "17.6K") == 0);
     assert(strcmp(otakulink_format_token_count(text, sizeof(text), 1240000), "1.2M") == 0);
-}
-
-static void test_media_time_uses_minutes_and_seconds(void)
-{
-    char text[16];
-    assert(strcmp(otakulink_format_media_time(text, sizeof(text), 0), "0:00") == 0);
-    assert(strcmp(otakulink_format_media_time(text, sizeof(text), 65), "1:05") == 0);
-    assert(strcmp(otakulink_format_media_time(text, sizeof(text), -1), "0:00") == 0);
-}
-
-static void test_rgb565_rle_decodes_shared_wire_format(void)
-{
-    static const uint8_t encoded[] = {
-        'O', 'T', 'K', 'R', 'L', 'E', '1', '\0',
-        8, 0, 0, 0,
-        0x81, 0x12, 0x34,
-        0x01, 0xAB, 0xCD, 0xEF, 0x01,
-    };
-    static const uint8_t expected[] = {
-        0x12, 0x34, 0x12, 0x34, 0xAB, 0xCD, 0xEF, 0x01,
-    };
-    uint8_t output[sizeof(expected)] = {0};
-
-    assert(otakulink_rgb565_rle_decode(encoded, sizeof(encoded),
-                                       output, sizeof(output)));
-    assert(memcmp(output, expected, sizeof(expected)) == 0);
-    assert(!otakulink_rgb565_rle_decode(encoded, sizeof(encoded) - 1,
-                                        output, sizeof(output)));
-    assert(!otakulink_rgb565_rle_decode(encoded, sizeof(encoded),
-                                        output, sizeof(output) - 2));
 }
 
 static void test_dirty_rectangle_merges_and_clips_screen_updates(void)
@@ -305,8 +267,11 @@ static void test_dirty_rectangle_merges_and_clips_screen_updates(void)
 
 int main(void)
 {
-    test_music_mode_uses_fast_bridge_poll();
-    test_music_assets_prefetch_in_every_display_mode();
+    assert(otakulink_bridge_setup_remaining(1000, 1000) == 60);
+    assert(otakulink_bridge_setup_remaining(60999, 1000) == 1);
+    assert(otakulink_bridge_setup_remaining(61000, 1000) == 0);
+    assert(otakulink_bridge_setup_remaining(70000, 69000) == 59);
+    assert(otakulink_bridge_setup_remaining(59744, UINT32_MAX - 255) == 0);
     test_display_mode_rejects_removed_and_unknown_modes();
     test_bridge_becomes_stale_only_after_ten_seconds();
     test_gif_validation_accepts_only_120_square_under_limit();
@@ -319,10 +284,7 @@ int main(void)
     test_multipart_gif_extracts_only_the_file_payload();
     test_quota_display_prefers_primary_window();
     test_remaining_quota_converts_and_clamps_used_percent();
-    test_net_tail_consumes_only_unseen_samples();
     test_token_count_uses_adaptive_units();
-    test_media_time_uses_minutes_and_seconds();
-    test_rgb565_rle_decodes_shared_wire_format();
     test_dirty_rectangle_merges_and_clips_screen_updates();
     puts("host core tests passed");
     return 0;

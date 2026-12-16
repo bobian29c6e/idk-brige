@@ -1,14 +1,4 @@
 dependencies:
-  espressif/esp_jpeg:
-    component_hash: defb83669293cbf86d0fa86b475ba5517aceed04ed70db435388c151ab37b5d7
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.3.1
   idf:
     source:
       type: idf
@@ -31,9 +21,8 @@ dependencies:
       type: service
     version: 8.3.11
 direct_dependencies:
-- espressif/esp_jpeg
 - joltwallet/littlefs
 - lvgl/lvgl
-manifest_hash: 140fcaddba55d65c1b1244a66a2d5c567e887b46a2332e959fdeca25845b7777
+manifest_hash: 8a727b141890fa65dd1ddebe4e88b22743fe550f7e874ca6e79a26dcd4c2d2fe
 target: esp32s3
 version: 2.0.0

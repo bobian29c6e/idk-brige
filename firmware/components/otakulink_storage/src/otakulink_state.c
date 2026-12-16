@@ -59,11 +59,6 @@ esp_err_t otakulink_state_init(void)
     memset(&s_state, 0, sizeof(s_state));
     s_state.mode = OTAKULINK_MODE_CODEX;
     s_state.brightness = 100;
-    s_state.net_cpu_pct = -1;
-    s_state.net_mem_pct = -1;
-    s_state.net_seq = -1;
-    s_state.music_artwork_rev = -1;
-    s_state.music_text_rev = -1;
     agent_defaults(&s_state.codex);
 
     nvs_handle_t handle;
@@ -106,24 +101,9 @@ void otakulink_state_get(otakulink_state_snapshot_t *out)
     xSemaphoreGive(s_lock);
 }
 
-void otakulink_state_get_music_assets(otakulink_music_asset_state_t *out)
-{
-    if (out == NULL || s_lock == NULL) {
-        return;
-    }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    out->mode = s_state.mode;
-    strlcpy(out->bridge, s_state.bridge, sizeof(out->bridge));
-    out->last_update_ms = s_state.last_update_ms;
-    out->has_update = s_state.has_update;
-    out->has_artwork = s_state.music_has_artwork;
-    out->artwork_rev = s_state.music_artwork_rev;
-    out->text_rev = s_state.music_text_rev;
-    xSemaphoreGive(s_lock);
-}
-
 esp_err_t otakulink_state_set_mode(otakulink_display_mode_t mode)
 {
+    if (mode != OTAKULINK_MODE_CODEX) return ESP_ERR_INVALID_ARG;
     const char *name = otakulink_display_mode_name(mode);
     esp_err_t err = save_string("mode", name);
     if (err == ESP_OK) {
@@ -156,65 +136,40 @@ esp_err_t otakulink_state_set_bridge(const char *host)
     esp_err_t err = save_string("bridge", host);
     if (err == ESP_OK) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        strlcpy(s_state.bridge, host, sizeof(s_state.bridge));
+        if (strcmp(s_state.bridge, host) != 0) {
+            strlcpy(s_state.bridge, host, sizeof(s_state.bridge));
+            s_state.bridge_generation++;
+            s_state.has_update = false;
+            s_state.last_update_ms = 0;
+            s_state.bridge_error[0] = 0;
+            s_state.bridge_failures = s_state.bridge_elapsed_ms = 0;
+        }
         xSemaphoreGive(s_lock);
     }
     return err;
 }
 
-void otakulink_state_update_agents(const otakulink_agent_state_t *codex,
-                                   uint32_t now_ms)
+bool otakulink_state_finish_poll(uint32_t generation, const otakulink_agent_state_t *codex,
+                                 const char *error, uint32_t now_ms, uint32_t elapsed_ms)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (codex != NULL) {
+    // Reject late responses, even if the address changed from A to B and back.
+    if (s_state.bridge_generation != generation) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    s_state.bridge_elapsed_ms = elapsed_ms;
+    strlcpy(s_state.bridge_error, error, sizeof(s_state.bridge_error));
+    if (codex) {
         s_state.codex = *codex;
+        s_state.last_update_ms = now_ms;
+        s_state.has_update = true;
+        s_state.bridge_failures = 0;
+    } else {
+        s_state.bridge_failures++;
     }
-    s_state.last_update_ms = now_ms;
-    s_state.has_update = true;
     xSemaphoreGive(s_lock);
-}
-
-void otakulink_state_update_net(int64_t rx_bps, int64_t tx_bps, int cpu_pct, int mem_pct,
-                                int64_t seq, const int64_t *rx_samples,
-                                const int64_t *tx_samples, size_t sample_count,
-                                uint32_t now_ms)
-{
-    if (sample_count > OTAKULINK_NET_TAIL_MAX) {
-        sample_count = OTAKULINK_NET_TAIL_MAX;
-    }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_state.net_rx_bps = rx_bps;
-    s_state.net_tx_bps = tx_bps;
-    s_state.net_cpu_pct = cpu_pct;
-    s_state.net_mem_pct = mem_pct;
-    s_state.net_seq = seq;
-    s_state.net_sample_count = rx_samples != NULL && tx_samples != NULL ? sample_count : 0;
-    if (s_state.net_sample_count > 0) {
-        memcpy(s_state.net_rx_samples, rx_samples, sample_count * sizeof(*rx_samples));
-        memcpy(s_state.net_tx_samples, tx_samples, sample_count * sizeof(*tx_samples));
-    }
-    s_state.last_update_ms = now_ms;
-    s_state.has_update = true;
-    xSemaphoreGive(s_lock);
-}
-
-void otakulink_state_update_music(const char *title, const char *artist,
-                                  int elapsed, int duration, bool playing,
-                                  bool has_artwork, int artwork_rev, int text_rev,
-                                  uint32_t now_ms)
-{
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    strlcpy(s_state.music_title, title != NULL ? title : "", sizeof(s_state.music_title));
-    strlcpy(s_state.music_artist, artist != NULL ? artist : "", sizeof(s_state.music_artist));
-    s_state.music_elapsed = elapsed;
-    s_state.music_duration = duration;
-    s_state.music_playing = playing;
-    s_state.music_has_artwork = has_artwork;
-    s_state.music_artwork_rev = artwork_rev;
-    s_state.music_text_rev = text_rev;
-    s_state.last_update_ms = now_ms;
-    s_state.has_update = true;
-    xSemaphoreGive(s_lock);
+    return true;
 }
 
 void otakulink_state_set_custom_sprite(bool custom)

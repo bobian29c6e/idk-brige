@@ -9,6 +9,10 @@ extern "C" {
 #endif
 
 #define OTAKULINK_BRIDGE_STALE_MS 10000u
+#define OTAKULINK_BRIDGE_SETUP_MS 60000u
+// Temporary isolated-AP address experiment; not a production network default.
+#define OTAKULINK_SETUP_IP "198.19.0.1"
+#define OTAKULINK_SETUP_URL "http://" OTAKULINK_SETUP_IP "/"
 #define OTAKULINK_GIF_MAX_BYTES (512u * 1024u)
 #define OTAKULINK_GIF_WIDTH 120u
 #define OTAKULINK_GIF_HEIGHT 120u
@@ -33,19 +37,8 @@ typedef enum {
 
 typedef enum {
     OTAKULINK_MODE_CODEX = 0,
-    OTAKULINK_MODE_NET,
-    OTAKULINK_MODE_MUSIC,
 } otakulink_display_mode_t;
 
-typedef struct {
-    otakulink_display_mode_t mode;
-    char bridge[64];
-    uint32_t last_update_ms;
-    bool has_update;
-    bool has_artwork;
-    int artwork_rev;
-    int text_rev;
-} otakulink_music_asset_state_t;
 
 typedef enum {
     OTAKULINK_GIF_OK = 0,
@@ -73,6 +66,7 @@ typedef struct {
 bool otakulink_display_mode_parse(const char *value, otakulink_display_mode_t *out);
 const char *otakulink_display_mode_name(otakulink_display_mode_t mode);
 bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool has_update);
+uint32_t otakulink_bridge_setup_remaining(uint32_t now_ms, uint32_t since_ms);
 bool otakulink_bridge_host_valid(const char *host);
 bool otakulink_url_decode(char *value);
 bool otakulink_wifi_credentials_valid(const char *ssid, const char *password);
@@ -82,19 +76,10 @@ otakulink_wifi_action_t otakulink_wifi_disconnect_action(bool provisioning,
                                                           unsigned disconnect_count);
 double otakulink_effective_quota_pct(double primary_pct, double weekly_pct);
 double otakulink_remaining_quota_pct(double used_pct);
-size_t otakulink_net_fresh_sample_count(int64_t previous_seq, int64_t current_seq,
-                                        size_t tail_count);
-uint32_t otakulink_bridge_poll_delay_ms(otakulink_display_mode_t mode);
-bool otakulink_music_prefetch_enabled(bool connected, const char *bridge,
-                                      uint32_t now_ms, uint32_t last_update_ms,
-                                      bool has_update);
 bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,
                             const otakulink_rect_t *area,
                             int16_t width, int16_t height);
-bool otakulink_rgb565_rle_decode(const uint8_t *encoded, size_t encoded_size,
-                                 uint8_t *output, size_t output_size);
 const char *otakulink_format_token_count(char *out, size_t size, int tokens);
-const char *otakulink_format_media_time(char *out, size_t size, int seconds);
 size_t otakulink_dns_build_a_reply(const uint8_t *query, size_t query_size,
                                    uint8_t *reply, size_t reply_size,
                                    const uint8_t ipv4[4]);

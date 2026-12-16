@@ -17,3 +17,6 @@ cc -std=c11 -Wall -Wextra -Werror \
   "$ROOT/tests/host/test_logs.c" \
   -o "$OUT/test_logs"
 "$OUT/test_logs"
+
+python3 "$ROOT/tests/host/check_io_regressions.py"
+python3 "$ROOT/tests/host/check_bridge.py"

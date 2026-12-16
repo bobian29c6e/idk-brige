@@ -16,6 +16,8 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +27,54 @@
 
 static const char *TAG = "OTAKULINK_HTTP";
 static httpd_handle_t s_server;
+
+static void peer_address(int fd, char *address, size_t capacity)
+{
+    struct sockaddr_in peer = {0};
+    socklen_t size = sizeof(peer);
+    strlcpy(address, "?", capacity);
+    if (getpeername(fd, (struct sockaddr *)&peer, &size) == 0 && peer.sin_family == AF_INET)
+        inet_ntop(AF_INET, &peer.sin_addr, address, capacity);
+}
+
+static void log_setup_request(httpd_req_t *req, const char *stage)
+{
+    if (!otakulink_network_is_provisioning()) return;
+    char peer[INET_ADDRSTRLEN], host[96] = "", agent[160] = "";
+    peer_address(httpd_req_to_sockfd(req), peer, sizeof(peer));
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK)
+        strlcpy(host, "<missing-or-too-long>", sizeof(host));
+    if (httpd_req_get_hdr_value_str(req, "User-Agent", agent, sizeof(agent)) != ESP_OK)
+        strlcpy(agent, "<missing-or-too-long>", sizeof(agent));
+    ESP_LOGI(TAG, "[配网HTTP] stage=%s client=%s method=%d path=%.*s host=%s ua=%s bytes=%u",
+             stage, peer, req->method, (int)strcspn(req->uri, "?"), req->uri,
+             host, agent, (unsigned)req->content_len);
+}
+
+static esp_err_t log_setup_socket(httpd_handle_t server, int fd)
+{
+    (void)server;
+    if (otakulink_network_is_provisioning()) {
+        char peer[INET_ADDRSTRLEN];
+        peer_address(fd, peer, sizeof(peer));
+        ESP_LOGI(TAG, "[配网TCP] client=%s fd=%d accepted", peer, fd);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t log_setup_http_error(httpd_req_t *req, httpd_err_code_t error)
+{
+    if (otakulink_network_is_provisioning()) {
+        char peer[INET_ADDRSTRLEN];
+        peer_address(httpd_req_to_sockfd(req), peer, sizeof(peer));
+        // A parser error may leave the URI and headers incomplete.
+        ESP_LOGW(TAG, "[配网HTTP] client=%s error=%d (400=%d 404=%d 405=%d 408=%d)",
+                 peer, error, HTTPD_400_BAD_REQUEST, HTTPD_404_NOT_FOUND,
+                 HTTPD_405_METHOD_NOT_ALLOWED, HTTPD_408_REQ_TIMEOUT);
+    }
+    httpd_resp_send_err(req, error, NULL);
+    return ESP_FAIL; // Preserve the default error response and socket closure.
+}
 
 static esp_err_t send_json(httpd_req_t *req, cJSON *root)
 {
@@ -58,6 +108,10 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "ip", network.ip);
     cJSON_AddStringToObject(root, "ssid", network.ssid);
     cJSON_AddStringToObject(root, "bridge", state->bridge);
+    cJSON_AddStringToObject(root, "bridge_error", !network.connected ? "wifi" :
+                            !state->bridge[0] ? "unconfigured" : state->bridge_error);
+    cJSON_AddNumberToObject(root, "bridge_failures", state->bridge_failures);
+    cJSON_AddNumberToObject(root, "bridge_elapsed_ms", state->bridge_elapsed_ms);
     cJSON_AddStringToObject(root, "mode", otakulink_display_mode_name(state->mode));
     cJSON_AddStringToObject(root, "effective", otakulink_display_mode_name(state->mode));
     cJSON_AddNumberToObject(root, "brightness", state->brightness);
@@ -67,6 +121,7 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "wifi_disconnect_reason", network.last_disconnect_reason);
     cJSON_AddBoolToObject(root, "wifi_connected", network.connected);
     cJSON_AddBoolToObject(root, "provisioning", network.provisioning);
+    cJSON_AddNumberToObject(root, "setup_countdown_s", network.setup_countdown_s);
     cJSON_AddNumberToObject(root, "sprite_rev", state->sprite_rev);
 
     cJSON *codex = cJSON_AddObjectToObject(root, "codex");
@@ -120,11 +175,20 @@ static esp_err_t read_form_body(httpd_req_t *req, char *body, size_t body_size)
 
 static esp_err_t form_value(const char *body, const char *key, char *out, size_t out_size)
 {
-    esp_err_t err = httpd_query_key_value(body, key, out, out_size);
+    // The longest field is a 63-byte password (189 bytes when percent-encoded).
+    char encoded[256];
+    esp_err_t err = httpd_query_key_value(body, key, encoded, sizeof(encoded));
     if (err != ESP_OK) {
         return err;
     }
-    return otakulink_url_decode(out) ? ESP_OK : ESP_ERR_INVALID_ARG;
+    if (!otakulink_url_decode(encoded)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (strlen(encoded) >= out_size) {
+        return ESP_ERR_HTTPD_RESULT_TRUNC;
+    }
+    strlcpy(out, encoded, out_size);
+    return ESP_OK;
 }
 
 static esp_err_t read_form_value(httpd_req_t *req, const char *key, char *out, size_t out_size)
@@ -147,7 +211,7 @@ static esp_err_t display_handler(httpd_req_t *req)
     if (read_form_value(req, "mode", value, sizeof(value)) != ESP_OK ||
         !otakulink_display_mode_parse(value, &mode)) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                                   "mode must be codex, net or music");
+                                   "mode must be codex");
     }
     ESP_RETURN_ON_ERROR(otakulink_state_set_mode(mode), TAG, "保存显示模式失败");
     ESP_LOGI(TAG, "显示模式已设置为 %s", value);
@@ -185,39 +249,48 @@ static esp_err_t brightness_handler(httpd_req_t *req)
 
 static esp_err_t wifi_handler(httpd_req_t *req)
 {
-    char body[256];
+    log_setup_request(req, "wifi_submit");
+    char body[3 * (32 + 63) + sizeof("ssid=&password=")];
     char ssid[33];
     char password[64] = {0};
     if (read_form_body(req, body, sizeof(body)) != ESP_OK ||
         form_value(body, "ssid", ssid, sizeof(ssid)) != ESP_OK) {
+        ESP_LOGW(TAG, "[配网表单] 拒绝提交：读取失败或缺少 SSID");
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing SSID");
     }
     esp_err_t password_err = form_value(body, "password", password, sizeof(password));
     if (password_err == ESP_ERR_NOT_FOUND) {
         password[0] = '\0';
     } else if (password_err != ESP_OK) {
+        ESP_LOGW(TAG, "[配网表单] 拒绝提交：密码字段编码无效");
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid password encoding");
     }
     esp_err_t err = otakulink_network_set_credentials(ssid, password);
     if (err == ESP_ERR_INVALID_ARG) {
+        ESP_LOGW(TAG, "[配网表单] 拒绝提交：SSID 或密码长度无效");
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                    "SSID must be 1..32 bytes; password must be empty or 8..63 bytes");
     }
     ESP_RETURN_ON_ERROR(err, TAG, "保存 Wi-Fi 失败");
+    ESP_LOGI(TAG, "[配网表单] 已接受 SSID=%s，等待连接任务执行", ssid);
     static const char PAGE[] =
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
         "<title>OtakuLink</title><style>body{font:16px system-ui;max-width:520px;margin:48px auto;padding:0 20px}</style>"
         "<h1>正在连接</h1><p>设备正在尝试连接新 Wi-Fi。成功后配网热点会自动关闭，"
         "请在路由器或桌面桥接程序中查找设备。</p>";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, PAGE, HTTPD_RESP_USE_STRLEN);
+    esp_err_t response = httpd_resp_send(req, PAGE, HTTPD_RESP_USE_STRLEN);
+    ESP_LOGI(TAG, "[配网HTTP] wifi_submit response=%s", esp_err_to_name(response));
+    return response;
 }
 
 static esp_err_t wifi_scan_handler(httpd_req_t *req)
 {
+    log_setup_request(req, "scan_start");
     otakulink_wifi_network_t networks[16];
     size_t count = 0;
     esp_err_t err = otakulink_network_scan(networks, 16, &count);
+    ESP_LOGI(TAG, "[配网扫描] result=%s count=%u", esp_err_to_name(err), (unsigned)count);
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                    "Wi-Fi scan failed");
@@ -419,9 +492,38 @@ static esp_err_t sprite_reset_handler(httpd_req_t *req)
     return send_ok(req);
 }
 
+static esp_err_t captive_redirect_handler(httpd_req_t *req)
+{
+    if (!otakulink_network_is_provisioning()) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
+    }
+    log_setup_request(req, "captive_probe");
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", OTAKULINK_SETUP_URL);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    // A nonempty body is required by iOS captive portal detection (IDF example).
+    esp_err_t err = httpd_resp_sendstr(req,
+        "<a href='" OTAKULINK_SETUP_URL "'>Connect to Wi-Fi</a>");
+    ESP_LOGI(TAG, "[配网HTTP] probe status=302 location=" OTAKULINK_SETUP_URL " send=%s",
+             esp_err_to_name(err));
+    return err;
+}
+
 static esp_err_t root_handler(httpd_req_t *req)
 {
     if (otakulink_network_is_provisioning()) {
+        char host[96] = "", station_host[24];
+        otakulink_network_info_t network;
+        otakulink_network_get_info(&network);
+        snprintf(station_host, sizeof(station_host), "%s:80", network.ip);
+        if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK &&
+            strcmp(host, OTAKULINK_SETUP_IP) != 0 && strcmp(host, OTAKULINK_SETUP_IP ":80") != 0 &&
+            strcmp(host, network.ip) != 0 && strcmp(host, station_host) != 0) {
+            return captive_redirect_handler(req);
+        }
+        log_setup_request(req, "page");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
         static const char SETUP_PAGE[] =
             "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             "<title>OtakuLink 配网</title><style>body{font:16px system-ui;max-width:520px;margin:36px auto;padding:0 20px;color:#18202a}"
@@ -435,7 +537,10 @@ static esp_err_t root_handler(httpd_req_t *req)
             "<button type=submit>连接 Wi-Fi</button></form><p id=status>正在搜索附近网络...</p>"
             "<script>const l=document.getElementById('networks'),s=document.getElementById('status');fetch('/api/wifi/scan').then(r=>r.json()).then(a=>{for(const n of a){const o=document.createElement('option');o.value=n.ssid;o.label=n.rssi+' dBm';l.append(o)}s.textContent=a.length?'请选择网络并输入密码':'未搜索到网络，请手动输入名称'}).catch(()=>s.textContent='搜索失败，请手动输入名称')</script>";
         httpd_resp_set_type(req, "text/html; charset=utf-8");
-        return httpd_resp_send(req, SETUP_PAGE, HTTPD_RESP_USE_STRLEN);
+        esp_err_t err = httpd_resp_send(req, SETUP_PAGE, HTTPD_RESP_USE_STRLEN);
+        ESP_LOGI(TAG, "[配网HTTP] page status=200 bytes=%u send=%s",
+                 (unsigned)(sizeof(SETUP_PAGE) - 1), esp_err_to_name(err));
+        return err;
     }
     static const char PAGE[] =
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
@@ -446,24 +551,12 @@ static esp_err_t root_handler(httpd_req_t *req)
         "code{background:#eef1f4;padding:2px 5px}</style><h1>OtakuLink</h1>"
         "<p><a href=/api/info><code>/api/info</code></a> · <a href=/logs>查看设备日志</a></p><h2>显示模式</h2>"
         "<form method=post action=/api/display><input type=hidden name=mode value=codex><button>Codex</button></form>"
-        "<form method=post action=/api/display><input type=hidden name=mode value=net><button>网速</button></form>"
-        "<form method=post action=/api/display><input type=hidden name=mode value=music><button>音乐</button></form>"
         "<h2>屏幕亮度</h2><form method=post action=/api/brightness>"
         "<input name=level type=range min=0 max=100 value=100><button>应用</button></form>"
         "<h2>网络</h2><form method=post action=/api/wifi/reset>"
         "<button class=danger>清除 Wi-Fi 并进入配网</button></form>";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     return httpd_resp_send(req, PAGE, HTTPD_RESP_USE_STRLEN);
-}
-
-static esp_err_t captive_redirect_handler(httpd_req_t *req)
-{
-    if (!otakulink_network_is_provisioning()) {
-        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "not found");
-    }
-    ESP_LOGI(TAG, "配网门户请求 path=%s", req->uri);
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return root_handler(req);
 }
 
 esp_err_t otakulink_http_start(void)
@@ -473,7 +566,12 @@ esp_err_t otakulink_http_start(void)
     config.max_uri_handlers = 20;
     config.stack_size = 8192;
     config.uri_match_fn = httpd_uri_match_wildcard;
+    config.open_fn = log_setup_socket;
     ESP_RETURN_ON_ERROR(httpd_start(&s_server, &config), TAG, "HTTP server start failed");
+    const httpd_err_code_t errors[] = {HTTPD_400_BAD_REQUEST, HTTPD_404_NOT_FOUND,
+                                     HTTPD_405_METHOD_NOT_ALLOWED, HTTPD_408_REQ_TIMEOUT};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i)
+        ESP_ERROR_CHECK(httpd_register_err_handler(s_server, errors[i], log_setup_http_error));
 
     const httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = root_handler};
     const httpd_uri_t info = {.uri = "/api/info", .method = HTTP_GET, .handler = info_handler};

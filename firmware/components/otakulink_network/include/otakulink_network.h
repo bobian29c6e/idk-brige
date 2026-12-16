@@ -13,6 +13,7 @@ extern "C" {
 typedef struct {
     bool connected;
     bool provisioning;
+    uint32_t setup_countdown_s;
     char ssid[33];
     char ip[16];
     int rssi;

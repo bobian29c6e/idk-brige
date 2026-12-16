@@ -1,5 +1,12 @@
 #include "otakulink_core.h"
 
+uint32_t otakulink_bridge_setup_remaining(uint32_t now_ms, uint32_t since_ms)
+{
+    uint32_t elapsed = now_ms - since_ms;
+    return elapsed >= OTAKULINK_BRIDGE_SETUP_MS ? 0 :
+        (OTAKULINK_BRIDGE_SETUP_MS - elapsed + 999u) / 1000u;
+}
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,8 +18,6 @@ typedef struct {
 
 static const mode_entry_t MODES[] = {
     {"codex", OTAKULINK_MODE_CODEX},
-    {"net", OTAKULINK_MODE_NET},
-    {"music", OTAKULINK_MODE_MUSIC},
 };
 
 bool otakulink_display_mode_parse(const char *value, otakulink_display_mode_t *out)
@@ -155,19 +160,6 @@ double otakulink_remaining_quota_pct(double used_pct)
     return 100 - used_pct;
 }
 
-uint32_t otakulink_bridge_poll_delay_ms(otakulink_display_mode_t mode)
-{
-    return mode == OTAKULINK_MODE_MUSIC ? 500u : 1000u;
-}
-
-bool otakulink_music_prefetch_enabled(bool connected, const char *bridge,
-                                      uint32_t now_ms, uint32_t last_update_ms,
-                                      bool has_update)
-{
-    return connected && bridge != NULL && bridge[0] != '\0' &&
-           !otakulink_bridge_is_stale(now_ms, last_update_ms, has_update);
-}
-
 bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,
                             const otakulink_rect_t *area,
                             int16_t width, int16_t height)
@@ -200,69 +192,6 @@ bool otakulink_rect_include(otakulink_rect_t *dirty, bool *has_dirty,
     return true;
 }
 
-bool otakulink_rgb565_rle_decode(const uint8_t *encoded, size_t encoded_size,
-                                 uint8_t *output, size_t output_size)
-{
-    static const uint8_t magic[8] = {'O', 'T', 'K', 'R', 'L', 'E', '1', '\0'};
-    if (encoded == NULL || output == NULL || encoded_size < 12 ||
-        memcmp(encoded, magic, sizeof(magic)) != 0 || (output_size & 1u) != 0) {
-        return false;
-    }
-    uint32_t declared_size = (uint32_t)encoded[8] |
-                             ((uint32_t)encoded[9] << 8) |
-                             ((uint32_t)encoded[10] << 16) |
-                             ((uint32_t)encoded[11] << 24);
-    if (declared_size != output_size) {
-        return false;
-    }
-
-    size_t input_offset = 12;
-    size_t output_offset = 0;
-    while (input_offset < encoded_size && output_offset < output_size) {
-        uint8_t control = encoded[input_offset++];
-        size_t pixel_count = (size_t)(control & 0x7Fu) + 1u;
-        size_t byte_count = pixel_count * 2u;
-        if (byte_count > output_size - output_offset) {
-            return false;
-        }
-        if ((control & 0x80u) != 0) {
-            if (encoded_size - input_offset < 2) {
-                return false;
-            }
-            uint8_t high = encoded[input_offset++];
-            uint8_t low = encoded[input_offset++];
-            for (size_t i = 0; i < pixel_count; ++i) {
-                output[output_offset++] = high;
-                output[output_offset++] = low;
-            }
-        } else {
-            if (encoded_size - input_offset < byte_count) {
-                return false;
-            }
-            memcpy(output + output_offset, encoded + input_offset, byte_count);
-            input_offset += byte_count;
-            output_offset += byte_count;
-        }
-    }
-    return input_offset == encoded_size && output_offset == output_size;
-}
-
-size_t otakulink_net_fresh_sample_count(int64_t previous_seq, int64_t current_seq,
-                                        size_t tail_count)
-{
-    if (current_seq < 0 || tail_count == 0) {
-        return 0;
-    }
-    if (previous_seq < 0) {
-        return tail_count < 8 ? tail_count : 8;
-    }
-    if (current_seq <= previous_seq) {
-        return 0;
-    }
-    uint64_t delta = (uint64_t)(current_seq - previous_seq);
-    return delta < tail_count ? (size_t)delta : tail_count;
-}
-
 const char *otakulink_format_token_count(char *out, size_t size, int tokens)
 {
     if (out == NULL || size == 0) {
@@ -276,15 +205,6 @@ const char *otakulink_format_token_count(char *out, size_t size, int tokens)
     } else {
         snprintf(out, size, "%d", value);
     }
-    return out;
-}
-
-const char *otakulink_format_media_time(char *out, size_t size, int seconds)
-{
-    if (seconds < 0) {
-        seconds = 0;
-    }
-    snprintf(out, size, "%d:%02d", seconds / 60, seconds % 60);
     return out;
 }
 
@@ -309,12 +229,12 @@ size_t otakulink_dns_build_a_reply(const uint8_t *query, size_t query_size,
         return 0;
     }
     ++cursor;
-    if (query[cursor] != 0 || query[cursor + 1] != 1 ||
-        query[cursor + 2] != 0 || query[cursor + 3] != 1) {
+    if (query[cursor + 2] != 0 || query[cursor + 3] != 1) {
         return 0;
     }
+    bool is_a = query[cursor] == 0 && query[cursor + 1] == 1;
     size_t question_size = cursor + 4;
-    if (reply_size < question_size + 16) {
+    if (reply_size < question_size + (is_a ? 16u : 0u)) {
         return 0;
     }
 
@@ -322,8 +242,11 @@ size_t otakulink_dns_build_a_reply(const uint8_t *query, size_t query_size,
     reply[2] = 0x81;
     reply[3] = 0x80;
     reply[6] = 0;
-    reply[7] = 1;
+    reply[7] = is_a ? 1 : 0;
     reply[8] = reply[9] = reply[10] = reply[11] = 0;
+
+    // IPv4-only portal: return NOERROR/NODATA instead of timing out other queries.
+    if (!is_a) return question_size;
 
     uint8_t answer[] = {
         0xc0, 0x0c,
