@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_heap_caps.h"
 #include "esp_task_wdt.h"
 #include "esp_system.h"
 #include "mbedtls/sha256.h"
@@ -271,6 +272,12 @@ static bool commit_image(void)
 
 static void request(httpd_req_t *req);
 static void expire_pair(void);
+static void check_timeout(void)
+{
+    if (ota_busy() && !restart && !trial && (now() - last >= 15000 || now() - start >= 300000))
+        stop("transfer timeout");
+}
+
 static void worker(void *arg)
 {
     for (;;) {
@@ -283,8 +290,7 @@ static void worker(void *arg)
         expire_pair();
         if (restart && now() >= restart)
             esp_restart();
-        if (ota_busy() && !restart && !trial && (now() - last >= 15000 || now() - start >= 300000))
-            stop("transfer timeout");
+        check_timeout();
     }
 }
 
@@ -404,6 +410,41 @@ static void expire_pair(void)
         clear_pair();
 }
 
+// IDF 5.2's PIN convenience helper serializes salt as a minimal MPI but records
+// the requested width. Supply a fixed-width salt and verifier to Security 2.
+#include "mbedtls/sha512.h"
+#include "mbedtls/bignum.h"
+static const uint8_t prime[384] = MBEDTLS_DHM_RFC3526_MODP_3072_P_BIN;
+static bool setup_verifier(const char *code, uint8_t salt[16])
+{
+    uint8_t inner[80], exponent[64], verifier[384];
+    char credentials[24];
+    esp_fill_random(salt, 16);
+    memcpy(inner, salt, 16);
+    int n = snprintf(credentials, sizeof(credentials), "%s:%s", id, code);
+    mbedtls_mpi g, x, N, v;
+    mbedtls_mpi_init(&g);
+    mbedtls_mpi_init(&x);
+    mbedtls_mpi_init(&N);
+    mbedtls_mpi_init(&v);
+    bool ok =
+        !mbedtls_sha512((uint8_t *)credentials, n, inner + 16, 0) &&
+        !mbedtls_sha512(inner, sizeof(inner), exponent, 0) &&
+        !mbedtls_mpi_read_binary(&N, prime, sizeof(prime)) && !mbedtls_mpi_lset(&g, 5) &&
+        !mbedtls_mpi_read_binary(&x, exponent, sizeof(exponent)) &&
+        !mbedtls_mpi_exp_mod(&v, &g, &x, &N, NULL) &&
+        !mbedtls_mpi_write_binary(&v, verifier, sizeof(verifier)) &&
+        esp_srp_set_salt_verifier(srp, (char *)salt, 16, (char *)verifier, sizeof(verifier)) == ESP_OK;
+    mbedtls_mpi_free(&g);
+    mbedtls_mpi_free(&x);
+    mbedtls_mpi_free(&N);
+    mbedtls_mpi_free(&v);
+    mbedtls_platform_zeroize(credentials, sizeof(credentials));
+    mbedtls_platform_zeroize(inner, sizeof(inner));
+    mbedtls_platform_zeroize(exponent, sizeof(exponent));
+    return ok;
+}
+
 static const char *pair(const uint8_t *data, size_t n, cJSON *out)
 {
     if (ota_busy() || now() < locked)
@@ -419,13 +460,15 @@ static const char *pair(const uint8_t *data, size_t n, cJSON *out)
     if (n == 0) {
         if (srp)
             return "已有配对请求，请等待配对码过期";
-        char code[7], *salt = NULL, *B = NULL;
+        uint8_t salt[16];
+        char code[7], *B = NULL;
         int len = 0;
         unsigned pin = 100000 + esp_random() % 900000;
         snprintf(code, sizeof(code), "%06u", pin);
         srp = esp_srp_init(ESP_NG_3072);
-        if (!srp || esp_srp_srv_pubkey(srp, id, strlen(id), code, 6, 16, &B, &len, &salt) != ESP_OK ||
-            !B || !salt || len <= 0 || len > 384) {
+        if (!srp || !setup_verifier(code, salt) ||
+            esp_srp_srv_pubkey_from_salt_verifier(srp, &B, &len) != ESP_OK || !B || len <= 0 ||
+            len > 384) {
             clear_pair();
             return "无法启动配对";
         }
@@ -441,7 +484,7 @@ static const char *pair(const uint8_t *data, size_t n, cJSON *out)
     }
     if (!srp)
         return "配对码已失效";
-    static const uint8_t prime[384] = MBEDTLS_DHM_RFC3526_MODP_3072_P_BIN;
+
     char *K = NULL, proof[64];
     uint16_t len = 0;
     client next = {0};
@@ -545,18 +588,19 @@ static const char *command(const char *action, uint8_t *body, size_t n, cJSON *o
 static void request(httpd_req_t *req)
 {
     size_t n = req->content_len, at = 0;
-    uint8_t *body = malloc(n + 1);
+    uint8_t *body = heap_caps_malloc(n + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     int64_t since = now();
     while (body && at < n && now() - since < 15000) {
-        int r = httpd_req_recv(req, (char *)body + at, n - at);
+        if (ota_busy() && !trial && !restart && (now() - last >= 15000 || now() - start >= 300000))
+            break;
+        int r = httpd_req_recv(req, (char *)body + at, n - at > 4096 ? 4096 : n - at);
         if (r == HTTPD_SOCK_ERR_TIMEOUT)
             continue;
         if (r <= 0)
             break;
         at += r;
     }
-    if (ota_busy() && !restart && !trial && (now() - last >= 15000 || now() - start >= 300000))
-        stop("transfer timeout");
+    check_timeout();
     cJSON *out = cJSON_CreateObject();
     const char *err = body && at == n ? command(req->user_ctx, body, n, out) : "连接超时";
     free(body);
