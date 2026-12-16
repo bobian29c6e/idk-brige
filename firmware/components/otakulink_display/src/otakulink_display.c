@@ -1,4 +1,5 @@
 #include "ota.h"
+#include "esp_app_desc.h"
 #include "otakulink_display.h"
 
 #include "codex_sprite.h"
@@ -619,6 +620,51 @@ static void render_agent(lv_obj_t *status_label, lv_obj_t *primary_quota_bar,
     }
 }
 
+static bool render_upgrade(void)
+{
+    static ota_phase previous = IDLE;
+    static lv_obj_t *detail, *bar;
+    static int last_value;
+    ota_view v = ota_screen();
+    bool pairing = v.phase == PAIRING;
+    if (!pairing && v.phase != RECEIVING && v.phase != VERIFYING && v.phase != REBOOTING) {
+        previous = IDLE;
+        return false;
+    }
+    int value = pairing ? (int)((v.expires - esp_timer_get_time()/1000 + 999)/1000) : v.percent;
+    if (previous != v.phase) {
+        previous = v.phase;
+        last_value = -1;
+        reset_scene();
+        s_bridge_offline_visible = false;
+        s_rendered_mode = (otakulink_display_mode_t)-1;
+        lv_color_t accent = lv_color_hex(0x69D6A5);
+        label(lv_scr_act(), pairing ? "OTA PAIRING" : "OTA UPDATE", &lv_font_montserrat_28,
+              accent, 0, 24, 480);
+        char line[80];
+        if (pairing) snprintf(line, sizeof(line), "%03u  %03u", v.pin/1000, v.pin%1000);
+        else snprintf(line, sizeof(line), "%.31s  >  %.31s", esp_app_get_description()->version, v.version);
+        label(lv_scr_act(), line, pairing ? &lv_font_montserrat_28 : &lv_font_montserrat_20,
+              lv_color_white(), 0, 78, 480);
+        if (!pairing) bar = create_quota_bar(60, 118, 360, accent);
+        detail = label(lv_scr_act(), "", &lv_font_montserrat_20, accent, 0, 145, 480);
+        label(lv_scr_act(), pairing ? "Enter code in Bridge" : "Please keep power on",
+              &lv_font_montserrat_14, lv_color_white(), 0, 212, 480);
+    }
+    if (value != last_value) {
+        last_value = value;
+        char text[64];
+        if (pairing) snprintf(text, sizeof(text), "Expires in %ds", value);
+        else {
+            lv_bar_set_value(bar, value, LV_ANIM_OFF);
+            snprintf(text, sizeof(text), "%d%%  %s", value, v.phase == RECEIVING ? "Writing firmware" :
+                     v.phase == VERIFYING ? "Verifying" : "Verified, restarting");
+        }
+        lv_label_set_text(detail, text);
+    }
+    return true;
+}
+
 static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms, unsigned frame)
 {
     if (otakulink_bridge_is_stale(now_ms, state->last_update_ms, state->has_update)) {
@@ -671,7 +717,7 @@ static void scene_task(void *argument)
         otakulink_state_get(&state);
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (xSemaphoreTakeRecursive(s_lvgl_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            render_page(&state, now_ms, now_ms / 250u);
+            if (!render_upgrade()) render_page(&state, now_ms, now_ms / 250u);
             xSemaphoreGiveRecursive(s_lvgl_lock);
         }
         vTaskDelay(pdMS_TO_TICKS(50));
