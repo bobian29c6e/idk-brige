@@ -47,15 +47,23 @@ static class Program
         var usage = new UsageFetcher();
         service.Usage = usage;
         byte[] StatusPayload() => service.Snapshot().ToJson();
+        var watch = new WatchPushService(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AIClockBridge"));
+        using var watchTimer = watch.Configured ? new System.Threading.Timer(
+            state => { _ = watch.Observe(service.Snapshot().Codex, DateTime.UtcNow); },
+            null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2)) : null;
         using var server = new MiniHttpServer(Port,
             routes: new()
             {
+                ["/watch/status"] = () => service.Snapshot().ToJson(watch: true),
+                ["/watch/push/status"] = watch.Diagnostics,
                 ["/"] = StatusPayload,
                 ["/status"] = StatusPayload,
                 ["/snapshot"] = StatusPayload,
             },
             postRoutes: new()
             {
+                ["/watch/push/register"] = watch.Register,
                 // Codex hooks push lifecycle events here (README §7).
                 ["/event"] = body =>
                 {

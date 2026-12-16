@@ -36,6 +36,7 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--test-pet" {
 let port: UInt16 = 8765
 let service = StatusService()
 let usage = UsageFetcher()
+let watchPush = WatchPushService()
 service.usage = usage
 func statusPayload() -> Data {
     let snapshot = service.snapshot()
@@ -44,10 +45,13 @@ func statusPayload() -> Data {
 }
 
 let server = HTTPServer(port: port, routes: [
+    "/watch/push/status": { watchPush.diagnostics() },
+    "/watch/status": { WatchStatusEndpoint.data(service.snapshot()) },
     "/": { service.snapshot().jsonData() },
     "/status": { statusPayload() },
     "/snapshot": { statusPayload() },
 ], postRoutes: [
+    "/watch/push/register": { watchPush.register($0) },
     // Codex hooks push lifecycle events here (see README §7).
     "/event": { body in
         if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -58,6 +62,10 @@ let server = HTTPServer(port: port, routes: [
         return Data("{\"ok\":false}".utf8)
     },
 ])
+// Observe the same cached state used by the watch, even when no client polls.
+Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
+    watchPush.observe(service.snapshot().codex)
+}
 // Passive discovery: the clock polls us, so its source IP identifies it.
 // Remember and adopt it so DHCP address changes heal without manual pairing.
 server.onRequest = { path, ip in

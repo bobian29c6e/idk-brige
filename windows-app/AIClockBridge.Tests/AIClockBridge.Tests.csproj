@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../AIClockBridge/WatchPushService.cs" Link="Production/WatchPushService.cs" />
     <Compile Include="../AIClockBridge/MiniHttpServer.cs" Link="Production/MiniHttpServer.cs" />
     <Compile Include="../AIClockBridge/DeviceClient.cs" Link="Production/DeviceClient.cs" />
     <Compile Include="../AIClockBridge/CodexDesktopPetSource.cs" Link="Production/CodexDesktopPetSource.cs" />

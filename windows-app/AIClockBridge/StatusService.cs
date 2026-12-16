@@ -42,12 +42,17 @@ class StatusSnapshot
     public long Ts;
 
     /// Serializes to the exact JSON shape the firmware's parseStatusJson expects.
-    public byte[] ToJson()
+    public byte[] ToJson(bool watch = false)
     {
         using var ms = new MemoryStream();
         using (var w = new Utf8JsonWriter(ms))
         {
             w.WriteStartObject();
+            if (watch)
+            {
+                w.WriteString("service", "aiclock-watch");
+                w.WriteNumber("version", 1);
+            }
             w.WriteNumber("ts", Ts);
             w.WriteStartObject("codex");
             w.WriteString("status", Codex.Status);
