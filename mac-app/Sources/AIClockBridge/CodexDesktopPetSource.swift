@@ -359,13 +359,14 @@ final class CodexDesktopPetSource {
 }
 
 final class CodexDesktopPetSyncCoordinator {
-    static let shared = CodexDesktopPetSyncCoordinator(source: .shared) { animation, slot, completion in
-        DeviceClient.uploadAnimation(animation, slot: slot, completion: completion)
+    static let shared = CodexDesktopPetSyncCoordinator(source: .shared) { animation, slot, deviceURL, completion in
+        DeviceClient.uploadAnimation(animation, slot: slot, to: deviceURL, completion: completion)
     }
 
-    typealias Uploader = (PetAnimation, String, @escaping (Error?) -> Void) -> Void
+    typealias Uploader = (PetAnimation, String, URL, @escaping (Error?) -> Void) -> Void
 
     private struct Target: Equatable {
+        let deviceURL: URL
         let petID: String
         let stateID: String
     }
@@ -378,6 +379,7 @@ final class CodexDesktopPetSyncCoordinator {
 
     private let source: CodexDesktopPetSource
     private let uploader: Uploader
+    private let deviceURL: () -> URL?
     private let lock = NSLock()
     private var desired: Target?
     private var synced: Target?
@@ -385,18 +387,19 @@ final class CodexDesktopPetSyncCoordinator {
     private var inFlight = false
     private var cachedFrames: CachedFrames?
 
-    init(source: CodexDesktopPetSource, uploader: @escaping Uploader) {
+    init(source: CodexDesktopPetSource, deviceURL: @escaping () -> URL? = { DeviceClient.baseURL },
+         uploader: @escaping Uploader) {
         self.source = source
+        self.deviceURL = deviceURL
         self.uploader = uploader
     }
 
-    func update(snapshot: Snapshot, deviceSpriteRevision: Int = DeviceClient.lastSpriteRevision,
-                deviceFramesReady: Bool? = nil) {
-        _ = deviceSpriteRevision
+    func update(snapshot: Snapshot, deviceFramesReady: Bool? = nil) {
+        guard let deviceURL = deviceURL() else { return }
         let petID = source.selectedAvatarID()
         let state = source.animationState(status: snapshot.codex.status,
                                           needsInput: snapshot.codex.needsInput)
-        let target = Target(petID: petID, stateID: state.id)
+        let target = Target(deviceURL: deviceURL, petID: petID, stateID: state.id)
         lock.lock()
         desired = target
         if let deviceFramesReady { lastDeviceFramesReady = deviceFramesReady }
@@ -414,7 +417,7 @@ final class CodexDesktopPetSyncCoordinator {
             lock.unlock()
             return
         }
-        uploader(animation, "codex") { [weak self] error in
+        uploader(animation, "codex", target.deviceURL) { [weak self] error in
             guard let self else { return }
             self.lock.lock()
             self.inFlight = false
@@ -452,7 +455,7 @@ final class CodexDesktopPetSyncCoordinator {
 
     private func syncDesired() {
         lock.lock()
-        guard let target = desired, !inFlight,
+        guard let target = desired, target.deviceURL == deviceURL(), !inFlight,
               synced != target || !lastDeviceFramesReady else {
             lock.unlock()
             return
@@ -478,7 +481,7 @@ final class CodexDesktopPetSyncCoordinator {
             lock.unlock()
             return
         }
-        uploader(animation, "codex") { [weak self] error in
+        uploader(animation, "codex", target.deviceURL) { [weak self] error in
             guard let self else { return }
             self.lock.lock()
             self.inFlight = false

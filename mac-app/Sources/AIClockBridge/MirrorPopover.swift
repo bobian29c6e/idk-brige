@@ -8,26 +8,6 @@ private func decodeAnimatedGif(_ data: Data) -> [CGImage] {
     }
 }
 
-private func decodeCover(_ data: Data, w: Int, h: Int) -> CGImage? {
-    guard data.count >= w * h * 2 else { return nil }
-    let bytes = [UInt8](data)
-    var rgba = [UInt8](repeating: 255, count: w * h * 4)
-    for pixel in 0..<(w * h) {
-        let offset = pixel * 2
-        let value = (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
-        rgba[pixel * 4] = UInt8((value >> 11) & 0x1f) << 3
-        rgba[pixel * 4 + 1] = UInt8((value >> 5) & 0x3f) << 2
-        rgba[pixel * 4 + 2] = UInt8(value & 0x1f) << 3
-    }
-    let cfData = CFDataCreate(nil, rgba, rgba.count)!
-    guard let provider = CGDataProvider(data: cfData) else { return nil }
-    return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
-                   bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
-                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                   provider: provider, decode: nil, shouldInterpolate: false,
-                   intent: .defaultIntent)
-}
-
 struct MirrorAgentState {
     var status = "offline"
     var primaryPct: Double?
@@ -48,7 +28,6 @@ private struct SpriteCacheEntry {
 final class MirrorView: NSView {
     private static let width: CGFloat = 480
     private static let height: CGFloat = 272
-    private static let netColumns = 120
 
     var mode = "codex"
     var deviceOnline = false
@@ -57,44 +36,7 @@ final class MirrorView: NSView {
     var codexFrames: [CGImage] = []
     var codexFrameIndex = 0
 
-    var netCPU = -1
-    var netMem = -1
-    var netHeaderDL = "0 B/s"
-    var netHeaderUL = "0 B/s"
-    private var netRx = [Double](repeating: 0, count: netColumns)
-    private var netTx = [Double](repeating: 0, count: netColumns)
-
-    var musicTitle = ""
-    var musicArtist = ""
-    var musicAlbum = ""
-    var musicElapsed: Double = 0
-    var musicDuration: Double = 0
-    var musicPlaying = false
-    var musicCover: CGImage?
-
     override var isFlipped: Bool { true }
-
-    func setNetHistory(_ samples: [NetSpeedMonitor.Sample]) {
-        let tail = Array(samples.suffix(Self.netColumns))
-        let padding = max(0, Self.netColumns - tail.count)
-        netRx = [Double](repeating: 0, count: padding) + tail.map(\.rx)
-        netTx = [Double](repeating: 0, count: padding) + tail.map(\.tx)
-        needsDisplay = true
-    }
-
-    func pushNetSample(rx: Double, tx: Double) {
-        netRx.removeFirst()
-        netRx.append(rx)
-        netTx.removeFirst()
-        netTx.append(tx)
-        needsDisplay = true
-    }
-
-    static func speedText(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond >= 1_000_000 { return String(format: "%.1f MB/s", bytesPerSecond / 1_000_000) }
-        if bytesPerSecond >= 1_000 { return String(format: "%.0f KB/s", bytesPerSecond / 1_000) }
-        return String(format: "%.0f B/s", bytesPerSecond)
-    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -106,12 +48,7 @@ final class MirrorView: NSView {
         NSColor.black.setFill()
         NSRect(x: 0, y: 0, width: Self.width, height: Self.height).fill()
 
-        switch mode {
-        case "codex": drawAgent(ctx)
-        case "net": drawNet(ctx)
-        case "music": drawMusic(ctx)
-        default: drawAgent(ctx)
-        }
+        drawAgent(ctx)
 
         if !deviceOnline {
             drawText("设备离线", rect: NSRect(x: 0, y: 6, width: 480, height: 24),
@@ -208,83 +145,6 @@ final class MirrorView: NSView {
         ctx.restoreGState()
     }
 
-    private func drawNet(_ ctx: CGContext) {
-        drawText("DOWNLOAD", rect: NSRect(x: 12, y: 8, width: 180, height: 20),
-                 size: 14, color: NSColor(hex: 0x7f8a98))
-        drawText("UPLOAD", rect: NSRect(x: 288, y: 8, width: 180, height: 20),
-                 size: 14, color: NSColor(hex: 0x7f8a98))
-        drawText(netHeaderDL, rect: NSRect(x: 12, y: 25, width: 210, height: 36),
-                 size: 28, color: NSColor(hex: 0x69d6a5), weight: .bold)
-        drawText(netHeaderUL, rect: NSRect(x: 258, y: 25, width: 210, height: 36),
-                 size: 28, color: NSColor(hex: 0xffd166), weight: .bold)
-        let chart = CGRect(x: 0, y: 68, width: 480, height: 168)
-        ctx.setFillColor(NSColor.black.cgColor)
-        ctx.fill(chart)
-        ctx.setStrokeColor(NSColor(hex: 0x28313b).cgColor)
-        ctx.setLineWidth(1)
-        for row in 1...3 {
-            let y = chart.minY + chart.height * CGFloat(row) / 4
-            ctx.move(to: CGPoint(x: 0, y: y)); ctx.addLine(to: CGPoint(x: 480, y: y)); ctx.strokePath()
-        }
-        let peak = max(10_240, (netRx + netTx).max() ?? 0)
-        drawSeries(netRx, chart: chart, peak: peak, color: NSColor(hex: 0x69d6a5), ctx: ctx)
-        drawSeries(netTx, chart: chart, peak: peak, color: NSColor(hex: 0xffd166), ctx: ctx)
-        let cpu = netCPU >= 0 ? "\(netCPU)%" : "--"
-        let mem = netMem >= 0 ? "\(netMem)%" : "--"
-        drawText("CPU \(cpu)   MEM \(mem)", rect: NSRect(x: 0, y: 244, width: 480, height: 20),
-                 size: 14, color: NSColor(hex: 0xaab5c2), alignment: .center)
-    }
-
-    private func drawSeries(_ values: [Double], chart: CGRect, peak: Double,
-                            color: NSColor, ctx: CGContext) {
-        ctx.setStrokeColor(color.cgColor)
-        ctx.setLineWidth(2)
-        for (index, value) in values.enumerated() {
-            let x = chart.minX + CGFloat(index) * chart.width / CGFloat(max(1, values.count - 1))
-            let y = chart.maxY - CGFloat(max(0, min(1, value / peak))) * chart.height
-            if index == 0 { ctx.move(to: CGPoint(x: x, y: y)) }
-            else { ctx.addLine(to: CGPoint(x: x, y: y)) }
-        }
-        ctx.strokePath()
-    }
-
-    private func drawMusic(_ ctx: CGContext) {
-        drawText("NOW PLAYING", rect: NSRect(x: 20, y: 14, width: 180, height: 20),
-                 size: 14, color: NSColor(hex: 0x69d6a5), weight: .semibold)
-        let coverRect = CGRect(x: 20, y: 45, width: 184, height: 184)
-        if let musicCover {
-            drawSprite([musicCover], index: 0, rect: coverRect, ctx: ctx)
-        } else {
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.fill(coverRect)
-            ctx.setStrokeColor(NSColor(hex: 0x303842).cgColor)
-            ctx.stroke(coverRect)
-            drawText("MUSIC", rect: NSRect(x: 20, y: 122, width: 184, height: 28),
-                     size: 20, color: NSColor(hex: 0x7f8a98), alignment: .center, weight: .bold)
-        }
-        drawText(musicTitle.isEmpty ? "No music" : musicTitle,
-                 rect: NSRect(x: 224, y: 45, width: 232, height: 74),
-                 size: 20, color: NSColor(hex: 0xf5f7fa), weight: .bold,
-                 lineBreak: .byCharWrapping)
-        drawText(musicArtist, rect: NSRect(x: 224, y: 128, width: 232, height: 22),
-                 size: 14, color: NSColor(hex: 0xaab5c2))
-        drawText(musicAlbum, rect: NSRect(x: 224, y: 154, width: 232, height: 18),
-                 size: 12, color: NSColor(hex: 0x687482))
-        let fraction = musicDuration > 0 ? max(0, min(1, musicElapsed / musicDuration)) : 0
-        drawQuota(fraction * 100, x: 224, y: 195, width: 232,
-                  color: musicPlaying ? NSColor(hex: 0x69d6a5) : .gray)
-        drawText(formatMediaTime(musicElapsed), rect: NSRect(x: 224, y: 212, width: 90, height: 20),
-                 size: 14, color: NSColor(hex: 0xaab5c2))
-        drawText(formatMediaTime(musicDuration),
-                 rect: NSRect(x: 366, y: 212, width: 90, height: 20),
-                 size: 14, color: NSColor(hex: 0xaab5c2), alignment: .right)
-    }
-
-    private func formatMediaTime(_ value: Double) -> String {
-        let seconds = max(0, Int(value.rounded(.down)))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-
     private func drawText(_ text: String, rect: NSRect, size: CGFloat, color: NSColor,
                           alignment: NSTextAlignment = .left,
                           weight: NSFont.Weight = .regular,
@@ -310,13 +170,8 @@ private extension NSColor {
 
 final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     private let service: StatusService
-    private let netMonitor: NetSpeedMonitor
-    private let nowPlaying: NowPlayingMonitor
     private let popover = NSPopover()
     private let mirror = MirrorView()
-    private let modeControl = NSSegmentedControl(
-        labels: ["Codex", "网速", "音乐"],
-        trackingMode: .selectOne, target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "连接设备中…")
     private let brightnessSlider = NSSlider(value: 100, minValue: 0, maxValue: 100,
                                             target: nil, action: nil)
@@ -325,15 +180,12 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     private var lastBrightnessSentAt = Date.distantPast
     private var pollTimer: Timer?
     private var animTimer: Timer?
-    private var sweepTimer: Timer?
     private var spriteCache: [String: SpriteCacheEntry] = [:]
     private var fetchingSlots = Set<String>()
     private var lastInfo: DeviceInfo?
 
-    init(service: StatusService, netMonitor: NetSpeedMonitor, nowPlaying: NowPlayingMonitor) {
+    init(service: StatusService) {
         self.service = service
-        self.netMonitor = netMonitor
-        self.nowPlaying = nowPlaying
         super.init()
         popover.behavior = .transient
         popover.delegate = self
@@ -342,9 +194,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
 
     private func makeContent() -> NSViewController {
         let controller = NSViewController()
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 390))
-        modeControl.target = self
-        modeControl.action = #selector(modeChanged)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 350))
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .center
@@ -358,7 +208,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         let icon = NSImageView(image: NSImage(systemSymbolName: "sun.max.fill",
                                               accessibilityDescription: "亮度") ?? NSImage())
         icon.contentTintColor = .secondaryLabelColor
-        for view in [mirror, modeControl, icon, brightnessSlider, brightnessValueLabel, statusLabel] {
+        for view in [mirror, icon, brightnessSlider, brightnessValueLabel, statusLabel] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
@@ -367,12 +217,9 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
             mirror.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             mirror.widthAnchor.constraint(equalToConstant: 480),
             mirror.heightAnchor.constraint(equalToConstant: 272),
-            modeControl.topAnchor.constraint(equalTo: mirror.bottomAnchor, constant: 10),
-            modeControl.leadingAnchor.constraint(equalTo: mirror.leadingAnchor),
-            modeControl.trailingAnchor.constraint(equalTo: mirror.trailingAnchor),
             icon.leadingAnchor.constraint(equalTo: mirror.leadingAnchor),
             icon.centerYAnchor.constraint(equalTo: brightnessSlider.centerYAnchor),
-            brightnessSlider.topAnchor.constraint(equalTo: modeControl.bottomAnchor, constant: 8),
+            brightnessSlider.topAnchor.constraint(equalTo: mirror.bottomAnchor, constant: 12),
             brightnessSlider.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
             brightnessSlider.trailingAnchor.constraint(equalTo: brightnessValueLabel.leadingAnchor, constant: -8),
             brightnessValueLabel.centerYAnchor.constraint(equalTo: brightnessSlider.centerYAnchor),
@@ -397,18 +244,15 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        [pollTimer, animTimer, sweepTimer].forEach { $0?.invalidate() }
+        [pollTimer, animTimer].forEach { $0?.invalidate() }
         pollTimer = nil
         animTimer = nil
-        sweepTimer = nil
     }
 
     private func startTimers() {
-        [pollTimer, animTimer, sweepTimer].forEach { $0?.invalidate() }
+        [pollTimer, animTimer].forEach { $0?.invalidate() }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         animTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.animate() }
-        sweepTimer = Timer.scheduledTimer(withTimeInterval: NetSpeedMonitor.sampleInterval,
-                                          repeats: true) { [weak self] _ in self?.sweep() }
     }
 
     @objc private func brightnessChanged() {
@@ -428,8 +272,9 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private func tick() {
+        let requestedHost = DeviceClient.host
         DeviceClient.fetchInfo { [weak self] result in
-            guard let self, self.popover.isShown else { return }
+            guard let self, self.popover.isShown, DeviceClient.host == requestedHost else { return }
             switch result {
             case .failure:
                 self.mirror.deviceOnline = false
@@ -444,8 +289,8 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
                 self.applyScene(info)
                 self.ensureSprites(info)
                 self.syncBrightness(info)
-                self.modeControl.selectedSegment = DeviceClient.allowedModes.firstIndex(of: info.mode) ?? 0
-                self.statusLabel.stringValue = "\(info.ip) · \(info.mode) · 数据 \(info.bridge)"
+                let diagnosis = info.diagnosis(expected: DeviceClient.localIPv4().map { "\($0):\(port)" })
+                self.statusLabel.stringValue = "\(info.ip) · \(diagnosis)"
             }
         }
     }
@@ -457,12 +302,6 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private func applyScene(_ info: DeviceInfo) {
-        let enteredNet = info.effective == "net" && mirror.mode != "net"
-        mirror.mode = info.effective
-        if enteredNet {
-            let history = NetSpeedMonitor.downsample(netMonitor.history(240), maxPoints: 120)
-            mirror.setNetHistory(history)
-        }
         let snapshot = service.snapshot()
         mirror.codex = MirrorAgentState(status: snapshot.codex.status,
                                         primaryPct: snapshot.codex.primaryPct,
@@ -471,16 +310,6 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
                                         weeklyResetMin: snapshot.codex.weeklyResetMin,
                                         tokens: snapshot.codex.tokensToday,
                                         needsInput: snapshot.codex.needsInput)
-        if info.effective == "music" {
-            let playing = nowPlaying.snapshot
-            mirror.musicTitle = playing.title
-            mirror.musicArtist = playing.artist
-            mirror.musicAlbum = playing.album
-            mirror.musicElapsed = playing.elapsed
-            mirror.musicDuration = playing.duration
-            mirror.musicPlaying = playing.playing
-            mirror.musicCover = decodeCover(nowPlaying.coverRGB565, w: 128, h: 128)
-        }
         mirror.needsDisplay = true
     }
 
@@ -559,18 +388,6 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         mirror.needsDisplay = true
     }
 
-    private func sweep() {
-        guard mirror.mode == "net", popover.isShown else { return }
-        let current = netMonitor.current
-        let smooth = netMonitor.currentSmoothed
-        mirror.netHeaderDL = MirrorView.speedText(smooth.rx)
-        mirror.netHeaderUL = MirrorView.speedText(smooth.tx)
-        let stats = SystemStatsMonitor.shared.snapshot()
-        mirror.netCPU = stats.cpu
-        mirror.netMem = stats.mem
-        mirror.pushNetSample(rx: current.rx, tx: current.tx)
-    }
-
     private func animate() {
         guard lastInfo != nil else { return }
         if !mirror.codexFrames.isEmpty {
@@ -579,9 +396,4 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         mirror.needsDisplay = true
     }
 
-    @objc private func modeChanged() {
-        let index = min(max(0, modeControl.selectedSegment), DeviceClient.allowedModes.count - 1)
-        let mode = DeviceClient.allowedModes[index]
-        DeviceClient.setDisplayMode(mode) { [weak self] _ in self?.tick() }
-    }
 }

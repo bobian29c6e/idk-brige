@@ -31,14 +31,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private let codexUsageItem = NSMenuItem(title: "Codex …", action: nil, keyEquivalent: "")
     private let deviceInfoItem = NSMenuItem(title: "设备：未设置", action: nil, keyEquivalent: "")
+    private let devicesItem = NSMenuItem(title: "已连接设备（0）", action: nil, keyEquivalent: "")
+    private let devicesMenu = NSMenu()
+    private var devicesTimer: Timer?
 
-    init(service: StatusService, usage: UsageFetcher, netMonitor: NetSpeedMonitor,
-         nowPlaying: NowPlayingMonitor, port: UInt16) {
+    init(service: StatusService, usage: UsageFetcher, port: UInt16) {
         self.service = service
         self.usage = usage
         self.port = port
-        self.mirrorPopover = MirrorPopoverController(service: service, netMonitor: netMonitor,
-                                                     nowPlaying: nowPlaying)
+        self.mirrorPopover = MirrorPopoverController(service: service)
         super.init()
         buildMenu()
         if let button = statusItem.button {
@@ -86,6 +87,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         deviceInfoItem.isEnabled = false
         menu.addItem(deviceInfoItem)
+        devicesItem.submenu = devicesMenu
+        menu.addItem(devicesItem)
 
         for command in Self.visibleCommands {
             switch command {
@@ -119,6 +122,59 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         usage.refresh()
         refreshUsageLines()
         refreshDeviceSection()
+        refreshDeviceList()
+        devicesTimer?.invalidate()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refreshDeviceList() }
+        devicesTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .eventTracking)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        devicesTimer?.invalidate()
+        devicesTimer = nil
+    }
+
+    private func refreshDeviceList() {
+        let now = Date()
+        let devices = DeviceClient.presence.devices
+        let selectedIP = DeviceClient.baseURL?.host
+        devicesItem.title = "已连接设备（\(devices.filter { $0.isOnline(at: now) }.count)）"
+        var addresses = devices.map(\.ip)
+        if let selectedIP, !addresses.contains(selectedIP) { addresses.append(selectedIP) }
+        // Keep menu items stable while the pointer is over them.
+        if devicesMenu.items.compactMap({ $0.representedObject as? String }) != addresses {
+            devicesMenu.removeAllItems()
+            for ip in addresses {
+                let item = makeItem(ip, #selector(selectListedDevice(_:)))
+                item.representedObject = ip
+                devicesMenu.addItem(item)
+            }
+        }
+        if addresses.isEmpty, devicesMenu.items.isEmpty {
+            let item = NSMenuItem(title: "尚无 ESP 连接", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            devicesMenu.addItem(item)
+        }
+        for item in devicesMenu.items {
+            guard let ip = item.representedObject as? String else { continue }
+            var state = devices.first { $0.ip == ip }?.status(at: now) ?? "未收到桥接请求"
+            let detail = DeviceClient.recoveryStatus(ip)
+            if state != "在线" && !detail.isEmpty { state += " · " + detail }
+            let selected = ip == selectedIP
+            item.title = "\(ip) · \(state)\(selected ? " · 当前控制" : "")"
+            item.state = selected ? .on : .off
+        }
+    }
+
+    @objc private func selectListedDevice(_ sender: NSMenuItem) {
+        guard let ip = sender.representedObject as? String else { return }
+        // Preserve a manually entered URL/port when reselecting the same device.
+        let address = DeviceClient.baseURL?.host == ip ? DeviceClient.host : ip
+        DeviceClient.selectManually(address)
+        FileHandle.standardError.write(Data("[devices] manually selected \(address)\n".utf8))
+        refreshDeviceSection()
+        refreshDeviceList()
     }
 
     private func refreshUsageLines() {
@@ -155,23 +211,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         deviceInfoItem.title = "设备：\(host)（连接中…）"
         DeviceClient.fetchInfo { [weak self] result in
-            guard let self = self else { return }
+            guard let self = self, DeviceClient.host == host else { return }
             switch result {
             case let .success(info):
                 let sprites = [info.codexCustomSprite ? "X:自定义" : "X:默认"]
-                let showing = info.mode == "net" ? "网速"
-                    : info.mode == "music" ? "音乐"
-                    : "Codex"
+                let showing = "Codex"
+                let expected = DeviceClient.localIPv4().map { "\($0):\(self.port)" }
+                let diagnosis = info.diagnosis(expected: expected)
                 self.deviceInfoItem.title =
-                    "设备：\(info.ip) · 正在显示 \(showing) · \(sprites.joined(separator: " "))"
+                    "设备：\(info.ip) · \(diagnosis) · 正在显示 \(showing) · \(sprites.joined(separator: " "))"
             case .failure:
                 self.deviceInfoItem.title = "设备：\(host)（无法连接）"
                 // self-heal: the device may have moved to a new DHCP address;
                 // if it recently polled us from a different IP, adopt that.
                 let seen = DeviceClient.lastSeenIP
-                if !seen.isEmpty, !host.hasPrefix(seen) {
+                if !DeviceClient.isManuallySelected, !seen.isEmpty, DeviceClient.baseURL?.host != seen {
                     DeviceClient.verifyDevice(ip: seen) { ok in
-                        if ok {
+                        if ok, !DeviceClient.isManuallySelected, DeviceClient.host == host {
                             DeviceClient.host = seen
                             self.refreshDeviceSection()
                         }
@@ -184,12 +240,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     // MARK: - pairing
 
     @objc private func autoPairAction() {
+        DeviceClient.enableAutomaticSelection()
         deviceInfoItem.title = "设备：正在查找…"
         DeviceClient.autoPair(progress: { [weak self] msg in
             self?.deviceInfoItem.title = "设备：\(msg)"
         }, completion: { [weak self] ip in
             if let ip = ip {
-                Self.toast("配对成功", "已找到设备并配对：\(ip)")
+                guard DeviceClient.host == ip else { return }
+                self?.pointBridgeHere()
                 self?.refreshDeviceSection()
             } else {
                 Self.toast("未找到设备", """
@@ -216,7 +274,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            DeviceClient.host = input.stringValue.trimmingCharacters(in: .whitespaces)
+            DeviceClient.selectManually(input.stringValue)
             refreshDeviceSection()
         }
     }
@@ -227,18 +285,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return
         }
         let bridge = "\(ip):\(port)"
+        let selected = DeviceClient.host
         DeviceClient.setBridgeHost(bridge) { error in
+            guard selected == DeviceClient.host else { return }
             if let error = error {
                 Self.toast("设置失败", error.localizedDescription)
             } else {
-                Self.toast("已设置", "设备将从 http://\(bridge)/status 拉取状态")
+                Self.toast("已设置", "已写入 \(bridge)，等待设备回连")
             }
         }
     }
 
     @objc private func showAddress() {
         let ip = DeviceClient.localIPv4() ?? "<本机局域网IP>"
-        Self.toast("桥接服务地址", "http://\(ip):\(port)/status\n\n设备端 Bridge host 填：\(ip):\(port)")
+        Self.toast("桥接服务地址", "ESP 状态：http://\(ip):\(port)/status\n手表状态：http://\(ip):\(port)/watch/status\n\nESP Bridge host 或手表 Mac 地址填：\(ip):\(port)")
     }
 
     private static func toast(_ title: String, _ text: String) {

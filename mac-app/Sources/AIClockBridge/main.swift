@@ -37,45 +37,16 @@ let port: UInt16 = 8765
 let service = StatusService()
 let usage = UsageFetcher()
 service.usage = usage
-let netMonitor = NetSpeedMonitor()
-netMonitor.start()
-let nowPlaying = NowPlayingMonitor()
-nowPlaying.start()
-service.musicPlayingProvider = { nowPlaying.snapshot.playing }
-
 func statusPayload() -> Data {
     let snapshot = service.snapshot()
-    PetAnimationCoordinator.shared.update(snapshot)
+    CodexDesktopPetSyncCoordinator.shared.update(snapshot: snapshot)
     return snapshot.jsonData()
-}
-
-func combinedPayload(net: Bool = false, music: Bool = false) -> Data {
-    let stats = SystemStatsMonitor.shared.snapshot()
-    let netData = net
-        ? netMonitor.jsonData(cpu: stats.cpu, mem: stats.mem,
-                              historyPoints: 120, windowSamples: 240)
-        : nil
-    let musicData = music ? nowPlaying.jsonData() : nil
-    return BridgeSnapshot.compose(status: statusPayload(), net: netData, music: musicData)
-        ?? Data("{}".utf8)
 }
 
 let server = HTTPServer(port: port, routes: [
     "/": { service.snapshot().jsonData() },
     "/status": { statusPayload() },
-    "/snapshot": { combinedPayload(music: true) },
-    "/snapshot/net": { combinedPayload(net: true, music: true) },
-    "/snapshot/music": { combinedPayload(music: true) },
-    "/net": {
-        let stats = SystemStatsMonitor.shared.snapshot()
-        return netMonitor.jsonData(cpu: stats.cpu, mem: stats.mem)
-    },
-    "/music": { nowPlaying.jsonData() },
-], binaryRoutes: [
-    "/music/cover.raw": { nowPlaying.coverRGB565 },
-    "/music/text.raw": { nowPlaying.textRGB565 },
-    "/music/cover.jpg": { nowPlaying.coverJPEG },
-    "/music/text.rle": { nowPlaying.textRLE },
+    "/snapshot": { statusPayload() },
 ], postRoutes: [
     // Codex hooks push lifecycle events here (see README §7).
     "/event": { body in
@@ -90,17 +61,15 @@ let server = HTTPServer(port: port, routes: [
 // Passive discovery: the clock polls us, so its source IP identifies it.
 // Remember and adopt it so DHCP address changes heal without manual pairing.
 server.onRequest = { path, ip in
-    guard path == "/status" || path == "/net" || path == "/music" || path.hasPrefix("/snapshot"),
-          ip != "127.0.0.1", ip != "::1", !ip.isEmpty else { return }
-    DeviceClient.devicePollAt = Date()
-    DeviceClient.lastSeenIP = ip
-    if DeviceClient.host != ip { DeviceClient.host = ip }
+    DispatchQueue.main.async { DeviceClient.observePoll(path: path, ip: ip) }
 }
 // Active fallback for when the passive route can't fire at all (fresh /
 // erased device knows no bridge host, so it never polls anyone): if the
 // device stays silent, find it ourselves and hand it our address.
-Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
     DeviceClient.healPairingIfNeeded(port: port)
+}
+Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
     DeviceClient.syncMissingSpriteFrames { service.snapshot() }
 }
 DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
@@ -116,8 +85,7 @@ do {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let menuBar = MenuBarController(service: service, usage: usage, netMonitor: netMonitor,
-                                nowPlaying: nowPlaying, port: port)
+let menuBar = MenuBarController(service: service, usage: usage, port: port)
 _ = menuBar // retain
 usage.startAutoRefresh()
 app.run()

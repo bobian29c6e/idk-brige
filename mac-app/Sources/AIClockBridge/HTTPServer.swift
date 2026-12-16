@@ -8,7 +8,6 @@ import Network
 final class HTTPServer {
     private let port: NWEndpoint.Port
     private let routes: [String: () -> Data]
-    private let binaryRoutes: [String: () -> Data]
     private let postRoutes: [String: (Data) -> Data]
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "aiclock.http")
@@ -19,11 +18,10 @@ final class HTTPServer {
     /// the device's LAN address without any scanning.
     var onRequest: ((String, String) -> Void)?
 
-    init(port: UInt16, routes: [String: () -> Data], binaryRoutes: [String: () -> Data] = [:],
+    init(port: UInt16, routes: [String: () -> Data],
          postRoutes: [String: (Data) -> Data] = [:]) {
         self.port = NWEndpoint.Port(rawValue: port)!
         self.routes = routes
-        self.binaryRoutes = binaryRoutes
         self.postRoutes = postRoutes
     }
 
@@ -42,54 +40,94 @@ final class HTTPServer {
     }
 
     private func receive(_ conn: NWConnection, buffer: Data) {
+        if buffer.range(of: Data("\r\n\r\n".utf8)) != nil {
+            process(conn, buf: buffer, isComplete: false, error: nil)
+            return
+        }
+        readMore(conn, buffer: buffer)
+    }
+
+    private func readMore(_ conn: NWConnection, buffer: Data) {
+        let expiry = DispatchWorkItem { conn.cancel() }
+        queue.asyncAfter(deadline: .now() + 10, execute: expiry)
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+            expiry.cancel()
+            guard let self = self else { conn.cancel(); return }
             var buf = buffer
             if let data = data { buf.append(data) }
-            if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
-                let header = String(decoding: buf[..<range.lowerBound], as: UTF8.self)
-                // NB: "\r\n" is a single grapheme cluster in Swift, so a
-                // Character-equality split on "\r"/"\n" never fires — use
-                // isNewline, which is true for the CRLF cluster.
-                let headerLines = header.split(whereSeparator: { $0.isNewline })
-                let firstLine = headerLines.first ?? ""
-                let parts = firstLine.split(separator: " ")
-                let method = parts.count >= 1 ? String(parts[0]).uppercased() : "GET"
-                let path = parts.count >= 2 ? String(parts[1]) : "/"
-
-                // POST bodies: wait until Content-Length bytes have arrived.
-                var contentLength = 0
-                for line in headerLines {
-                    let lower = line.lowercased()
-                    if lower.hasPrefix("content-length:") {
-                        contentLength = Int(line.dropFirst("content-length:".count)
-                            .trimmingCharacters(in: .whitespaces)) ?? 0
-                    }
-                }
-                let bodyAvailable = buf.count - range.upperBound
-                if method == "POST", bodyAvailable < contentLength, contentLength <= 1_000_000 {
-                    if isComplete || error != nil { conn.cancel() } else { self.receive(conn, buffer: buf) }
-                    return
-                }
-                let bodyEnd = min(buf.count, range.upperBound + contentLength)
-                let requestBody = buf.subdata(in: range.upperBound..<bodyEnd)
-                self.respond(conn, method: method, path: path, requestBody: requestBody)
-            } else if isComplete || error != nil {
-                conn.cancel()
-            } else {
-                self.receive(conn, buffer: buf)
-            }
+            self.process(conn, buf: buf, isComplete: isComplete, error: error)
         }
     }
 
-    private func respond(_ conn: NWConnection, method: String, path: String, requestBody: Data) {
+    private func process(_ conn: NWConnection, buf: Data, isComplete: Bool, error: NWError?) {
+        if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+            guard range.upperBound <= 16_384 else { self.reject(conn, status: "431 Request Header Fields Too Large"); return }
+            let header = String(decoding: buf[..<range.lowerBound], as: UTF8.self)
+            // NB: "\r\n" is a single grapheme cluster in Swift, so a
+            // Character-equality split on "\r"/"\n" never fires — use
+            // isNewline, which is true for the CRLF cluster.
+            let headerLines = header.split(whereSeparator: { $0.isNewline })
+            let firstLine = headerLines.first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let method = parts.count >= 1 ? String(parts[0]).uppercased() : "GET"
+            let path = parts.count >= 2 ? String(parts[1]) : "/"
+
+            // POST bodies: wait until Content-Length bytes have arrived.
+            var contentLength = 0
+            var hasContentLength = false
+            for line in headerLines {
+                let lower = line.lowercased()
+                guard !lower.hasPrefix("transfer-encoding:") else {
+                    self.reject(conn, status: "400 Bad Request"); return
+                }
+                if lower.hasPrefix("content-length:") {
+                    let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                    guard !hasContentLength, !value.isEmpty,
+                          value.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+                          let length = Int(value) else {
+                        self.reject(conn, status: "400 Bad Request"); return
+                    }
+                    guard length <= 1_000_000 else { self.reject(conn, status: "413 Payload Too Large"); return }
+                    contentLength = length
+                    hasContentLength = true
+                }
+            }
+            let bodyAvailable = buf.count - range.upperBound
+            if bodyAvailable < contentLength {
+                if isComplete || error != nil { conn.cancel() } else { self.readMore(conn, buffer: buf) }
+                return
+            }
+            let bodyEnd = min(buf.count, range.upperBound + contentLength)
+            let requestBody = buf.subdata(in: range.upperBound..<bodyEnd)
+            let connections = headerLines.filter { $0.lowercased().hasPrefix("connection:") }
+            let reuse = method == "GET" && path == "/snapshot" && parts.last == "HTTP/1.1"
+                && connections.count == 1 && connections[0].dropFirst(11)
+                    .trimmingCharacters(in: .whitespaces).lowercased() == "keep-alive"
+                && contentLength == 0 && !isComplete && error == nil
+            self.respond(conn, method: method, path: path, requestBody: requestBody,
+                         remainder: reuse ? Data(buf.dropFirst(bodyEnd)) : nil)
+        } else if buf.count > 16_384 {
+            self.reject(conn, status: "431 Request Header Fields Too Large")
+        } else if isComplete || error != nil {
+            conn.cancel()
+        } else {
+            self.readMore(conn, buffer: buf)
+        }
+    }
+
+    private func reject(_ conn: NWConnection, status: String) {
+        let response = Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        conn.send(content: response, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
+    private func respond(_ conn: NWConnection, method: String, path: String, requestBody: Data, remainder: Data?) {
         let clean = path.split(separator: "?").first.map(String.init) ?? path
-        if case let .hostPort(host, _) = conn.endpoint {
+        if method == "GET", case let .hostPort(host, _) = conn.endpoint {
             // "192.168.1.4%en0" -> "192.168.1.4"
             let ip = String(host.debugDescription.split(separator: "%").first ?? "")
             if !ip.isEmpty { onRequest?(clean, ip) }
         }
-        routeQueue.async { [routes, binaryRoutes, postRoutes] in
+        routeQueue.async { [routes, postRoutes] in
             let body: Data
             let statusLine: String
             let contentType: String
@@ -101,10 +139,6 @@ final class HTTPServer {
                 body = provider()
                 statusLine = "200 OK"
                 contentType = "application/json"
-            } else if method == "GET", let provider = binaryRoutes[clean] {
-                body = provider()
-                statusLine = body.isEmpty ? "404 Not Found" : "200 OK"
-                contentType = "application/octet-stream"
             } else {
                 body = Data("not found".utf8)
                 statusLine = "404 Not Found"
@@ -114,10 +148,13 @@ final class HTTPServer {
                 + "Content-Type: \(contentType)\r\n"
                 + "Content-Length: \(body.count)\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
-                + "Connection: close\r\n\r\n"
+                + "Connection: \(remainder == nil ? "close" : "keep-alive")\r\n\r\n"
             var response = Data(header.utf8)
             response.append(body)
-            conn.send(content: response, completion: .contentProcessed { _ in conn.cancel() })
+            conn.send(content: response, completion: .contentProcessed { error in
+                guard error == nil, let remainder else { conn.cancel(); return }
+                self.receive(conn, buffer: remainder)
+            })
         }
     }
 }

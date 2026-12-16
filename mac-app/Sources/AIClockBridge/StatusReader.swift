@@ -34,7 +34,6 @@ struct Snapshot {
     var claude: ClaudeStatus
     var codex: CodexStatus
     var ts: Int
-    var musicPlaying: Bool = false
 }
 
 /// Reads the logs and derives status, with a small time cache so back-to-back
@@ -52,9 +51,6 @@ final class StatusService {
     /// log-derived values remain the fallback for offline use.
     var usage: UsageFetcher?
 
-    /// Whether audio is playing right now. Music data is exposed to the
-    /// device, but the user still selects the music page manually.
-    var musicPlayingProvider: (() -> Bool)?
 
     // Hook-pushed live state (POST /event from Claude Code / Codex hooks).
     // Events beat the mtime heuristic while fresh: "working" for up to 10min
@@ -227,10 +223,8 @@ final class StatusService {
         snap.codex.status = overrideCodexStatus(snap.codex.status, with: codexEvent, now: now)
         snap.claude.needsInput = needsInput(claudeNeedsInputAt, now: now)
         snap.codex.needsInput = needsInput(codexNeedsInputAt, now: now)
-        let playingProvider = musicPlayingProvider
         lock.unlock()
 
-        snap.musicPlaying = playingProvider?() ?? false
         if shouldRefresh {
             refreshQueue.async { [weak self] in self?.refreshBaseStatus() }
         }
@@ -511,7 +505,6 @@ extension Snapshot {
         func num(_ v: Double?) -> Any { v.map { $0 as Any } ?? NSNull() }
         let dict: [String: Any] = [
             "ts": ts,
-            "music_playing": musicPlaying,
             "codex": [
                 "status": codex.status,
                 "tokens_today": codex.tokensToday,

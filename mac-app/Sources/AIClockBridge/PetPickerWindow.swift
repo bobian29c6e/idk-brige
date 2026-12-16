@@ -228,9 +228,6 @@ final class PetPickerWindowController: NSObject, NSTableViewDataSource, NSTableV
             statusLabel.stringValue = "保存失败：\(error.localizedDescription)"
             return
         }
-        uploadButton.isEnabled = false
-        PetAnimationCoordinator.shared.selectionChanged(slot: s.slot)
-        uploadButton.isEnabled = true
         statusLabel.stringValue = "已保存 \(pet.displayName) 的待机、工作和待确认动画，正在同步设备"
     }
 }

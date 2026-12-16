@@ -141,20 +141,20 @@ final class CodexDesktopPetSourceTests: XCTestCase {
         let source = CodexDesktopPetSource(chatGPTAppURL: root, stateURL: state,
                                            configURL: root.appendingPathComponent("missing.toml"))
         let uploader = RecordingUploader()
-        let coordinator = CodexDesktopPetSyncCoordinator(source: source, uploader: uploader.upload)
+        let coordinator = CodexDesktopPetSyncCoordinator(source: source, deviceURL: { URL(string: "http://192.0.2.10") }, uploader: uploader.upload)
         let snapshot = Snapshot(claude: ClaudeStatus(), codex: CodexStatus(status: "working"), ts: 1)
 
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 10)
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 10)
+        coordinator.update(snapshot: snapshot)
+        coordinator.update(snapshot: snapshot)
         waitUntil { uploader.finishedCount == 1 }
         XCTAssertEqual(uploader.uploads.map(\.slot), ["codex"])
 
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 10)
+        coordinator.update(snapshot: snapshot)
         XCTAssertEqual(uploader.uploads.count, 1)
 
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 11)
+        coordinator.update(snapshot: snapshot)
         wait(seconds: 0.2)
-        XCTAssertEqual(uploader.uploads.count, 1, "device sprite_rev changes after a successful upload must not cause a repeat upload")
+        XCTAssertEqual(uploader.uploads.count, 1, "repeated polls after a successful upload must not cause a repeat upload")
     }
 
     func testCodexCoordinatorResyncsWhenDeviceLosesFramesOrTargetChanges() throws {
@@ -175,28 +175,37 @@ final class CodexDesktopPetSourceTests: XCTestCase {
         let source = CodexDesktopPetSource(chatGPTAppURL: root, stateURL: state,
                                            configURL: root.appendingPathComponent("missing.toml"))
         let uploader = RecordingUploader()
-        let coordinator = CodexDesktopPetSyncCoordinator(source: source, uploader: uploader.upload)
+        var selected = URL(string: "http://192.0.2.10")!
+        let coordinator = CodexDesktopPetSyncCoordinator(source: source, deviceURL: { selected }, uploader: uploader.upload)
         var snapshot = Snapshot(claude: ClaudeStatus(), codex: CodexStatus(status: "working"), ts: 1)
 
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 10, deviceFramesReady: true)
+        coordinator.update(snapshot: snapshot, deviceFramesReady: true)
         waitUntil { uploader.finishedCount == 1 }
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 12, deviceFramesReady: false)
+        coordinator.update(snapshot: snapshot, deviceFramesReady: false)
         waitUntil { uploader.finishedCount == 2 }
         XCTAssertEqual(uploader.uploads.count, 2, "missing Codex RGB565 frames should force a resync")
 
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 14)
+        coordinator.update(snapshot: snapshot)
         wait(seconds: 0.2)
         XCTAssertEqual(uploader.uploads.count, 2)
 
         snapshot.codex.status = "idle"
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 14)
+        coordinator.update(snapshot: snapshot)
         waitUntil { uploader.finishedCount == 3 }
         XCTAssertEqual(uploader.uploads.count, 3, "changing Codex visual state should upload the new animation")
 
         try Data("{\"selected-avatar-id\":\"fireball\"}".utf8).write(to: state)
-        coordinator.update(snapshot: snapshot, deviceSpriteRevision: 16)
+        coordinator.update(snapshot: snapshot)
         waitUntil { uploader.finishedCount == 4 }
         XCTAssertEqual(uploader.uploads.count, 4, "changing selected pet should upload the new pet")
+
+        selected = URL(string: "http://192.0.2.11")!
+        coordinator.update(snapshot: snapshot, deviceFramesReady: true)
+        waitUntil { uploader.finishedCount == 5 }
+        XCTAssertEqual(uploader.uploads.last?.deviceURL, selected)
+        coordinator.update(snapshot: snapshot, deviceFramesReady: true)
+        wait(seconds: 0.1)
+        XCTAssertEqual(uploader.uploads.count, 5, "same device and state should still deduplicate")
     }
 
     private func tempDirectory() -> URL {
@@ -314,12 +323,12 @@ final class CodexDesktopPetSourceTests: XCTestCase {
 
 private final class RecordingUploader {
     private let lock = NSLock()
-    private(set) var uploads: [(slot: String, animation: PetAnimation)] = []
+    private(set) var uploads: [(slot: String, animation: PetAnimation, deviceURL: URL)] = []
     private(set) var finishedCount = 0
 
-    func upload(_ animation: PetAnimation, _ slot: String, _ completion: @escaping (Error?) -> Void) {
+    func upload(_ animation: PetAnimation, _ slot: String, _ deviceURL: URL, _ completion: @escaping (Error?) -> Void) {
         lock.lock()
-        uploads.append((slot, animation))
+        uploads.append((slot, animation, deviceURL))
         lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
             self.lock.lock()
