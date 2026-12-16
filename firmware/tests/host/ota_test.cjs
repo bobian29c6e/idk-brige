@@ -57,8 +57,9 @@ async function test(){
   console.log('PASS real IDF SRP6a proof, expiry, wrong code lockout, four clients, revoke');
   for(const ratio of [.01,.50,.99,1]){
     await begin();
-    for(let at=0;at<image.length*ratio;at+=32768){
-      const payload=chunk(f,at);
+    const end=Math.floor(image.length*ratio);
+    for(let at=0;at<end;at+=32768){
+      const payload=chunk(f,at).subarray(0,40+end-at);
       const replay=await sign('upload',payload);
       await send('upload',payload);
       if(at===0){
