@@ -1,5 +1,7 @@
 using System.Text;
 using System.Text.Json;
+using System.Diagnostics;
+using System.ComponentModel;
 
 namespace AIClockBridge;
 
@@ -10,7 +12,7 @@ namespace AIClockBridge;
 // pet picker window uses): AIClockBridge --test-pet <slug> codex <host>
 static class Program
 {
-    const int Port = 8765;
+    internal const int Port = 8765;
 
     [STAThread]
     static void Main(string[] args)
@@ -23,42 +25,23 @@ static class Program
 
         ApplicationConfiguration.Initialize();
 
+        using var instance = new Mutex(true, @"Local\OtakuLinkAIClockBridge", out var firstInstance);
+        if (!firstInstance)
+        {
+            MessageBox.Show("Bridge 已在运行，请点击任务栏右侧的 Bridge 图标。", "AI Clock Bridge");
+            return;
+        }
+
         var service = new StatusService();
         var usage = new UsageFetcher();
         service.Usage = usage;
-        var netMonitor = new NetSpeedMonitor();
-        netMonitor.Start();
-        var nowPlaying = new NowPlayingMonitor();
-        nowPlaying.Start();
-        service.MusicPlayingProvider = () => nowPlaying.Snapshot.Playing;
-
         byte[] StatusPayload() => service.Snapshot().ToJson();
-        byte[] CombinedPayload(bool net = false, bool music = false)
-        {
-            var stats = SystemStatsMonitor.Snapshot();
-            var netData = net ? netMonitor.ToJson(stats, historyPoints: 120, windowSamples: 240) : null;
-            var musicData = music ? nowPlaying.ToJson() : null;
-            return BridgeSnapshot.Compose(StatusPayload(), netData, musicData)
-                ?? Encoding.UTF8.GetBytes("{}");
-        }
-
-        var server = new MiniHttpServer(Port,
+        using var server = new MiniHttpServer(Port,
             routes: new()
             {
                 ["/"] = StatusPayload,
                 ["/status"] = StatusPayload,
-                ["/snapshot"] = () => CombinedPayload(music: true),
-                ["/snapshot/net"] = () => CombinedPayload(net: true, music: true),
-                ["/snapshot/music"] = () => CombinedPayload(music: true),
-                ["/net"] = () => netMonitor.ToJson(SystemStatsMonitor.Snapshot()),
-                ["/music"] = () => nowPlaying.ToJson(),
-            },
-            binaryRoutes: new()
-            {
-                ["/music/cover.raw"] = () => nowPlaying.CoverRgb565,
-                ["/music/text.raw"] = () => nowPlaying.TextRgb565,
-                ["/music/cover.jpg"] = () => nowPlaying.CoverJpeg,
-                ["/music/text.rle"] = () => nowPlaying.TextRle,
+                ["/snapshot"] = StatusPayload,
             },
             postRoutes: new()
             {
@@ -90,31 +73,24 @@ static class Program
                 },
             });
         // Passive discovery: the clock polls us, so its source IP identifies it.
-        // Remember it (for auto-pairing / DHCP-change self-healing) and adopt it
-        // outright when no device is configured yet.
-        server.OnRequest = (path, ip) =>
-        {
-            if (path != "/status" && path != "/net" && path != "/music"
-                && !path.StartsWith("/snapshot")) return;
-            if (ip == "127.0.0.1" || ip == "::1" || ip.Length == 0) return;
-            DeviceClient.DevicePollAt = DateTime.UtcNow;
-            DeviceClient.LastSeenIp = ip;
-            if (DeviceClient.Host.Length == 0) DeviceClient.Host = ip;
-        };
+        // Track polls per board; only automatic selection may follow a new address.
+        server.OnRequest = DeviceClient.ObservePoll;
         // Active fallback for when the passive route can't fire at all (fresh /
         // erased device knows no bridge host, so it never polls anyone): if the
         // device stays silent, find it ourselves and hand it our address.
         using var pairingWatchdog = new System.Threading.Timer(
+            state => { _ = DeviceClient.HealPairingIfNeeded(Port); }, null,
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        using var spriteWatchdog = new System.Threading.Timer(
             _ =>
             {
-                _ = DeviceClient.HealPairingIfNeeded(Port);
                 _ = DeviceClient.SyncMissingSpriteFrames(service.Snapshot);
             }, null,
             TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
         using var codexPetStateTimer = new System.Threading.Timer(_ =>
         {
             if (DeviceClient.Host.Length > 0)
-                CodexDesktopPetSyncCoordinator.Shared.Update(service.Snapshot());
+                _ = CodexDesktopPetSyncCoordinator.Shared.Update(service.Snapshot());
         }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
         _ = Task.Run(async () =>
         {
@@ -130,9 +106,12 @@ static class Program
         catch (Exception e)
         {
             Console.Error.WriteLine($"[bridge] failed to bind port {Port}: {e.Message}");
+            MessageBox.Show("无法启动设备连接。请退出其他版本的 Bridge 后重试。", "启动失败",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
 
-        var context = new TrayAppContext(service, usage, netMonitor, nowPlaying, Port);
+        var context = new TrayAppContext(service, usage, Port);
         usage.StartAutoRefresh();
         Application.Run(context);
     }
@@ -141,7 +120,7 @@ static class Program
     {
         var slug = args[1];
         var slot = args[2];
-        if (args.Length >= 4) DeviceClient.Host = args[3];
+        if (args.Length >= 4) DeviceClient.SelectManually(args[3]);
         var (w, h) = (120, 120);
         var state = PetdexService.States.First(s => s.Id == "running");
         try

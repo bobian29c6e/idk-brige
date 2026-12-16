@@ -19,16 +19,16 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="../AIClockBridge/BridgeSnapshot.cs" Link="Production/BridgeSnapshot.cs" />
+    <Compile Include="../AIClockBridge/MiniHttpServer.cs" Link="Production/MiniHttpServer.cs" />
+    <Compile Include="../AIClockBridge/DeviceClient.cs" Link="Production/DeviceClient.cs" />
+    <Compile Include="../AIClockBridge/CodexDesktopPetSource.cs" Link="Production/CodexDesktopPetSource.cs" />
     <Compile Include="../AIClockBridge/Presentation.cs" Link="Production/Presentation.cs" />
     <Compile Include="../AIClockBridge/StatusParsing.cs" Link="Production/StatusParsing.cs" />
     <Compile Include="../AIClockBridge/StatusService.cs" Link="Production/StatusService.cs" />
     <Compile Include="../AIClockBridge/SpriteFramePackage.cs" Link="Production/SpriteFramePackage.cs" />
-    <Compile Include="../AIClockBridge/MusicAssetCodec.cs" Link="Production/MusicAssetCodec.cs" />
     <Compile Include="../AIClockBridge/CodexPetSettings.cs" Link="Production/CodexPetSettings.cs" />
     <Compile Include="../AIClockBridge/MinimalAsarArchive.cs" Link="Production/MinimalAsarArchive.cs" />
     <Compile Include="../AIClockBridge/BridgeMenuContract.cs" Link="Production/BridgeMenuContract.cs" />
-    <Compile Include="../AIClockBridge/NetSpeedMonitor.cs" Link="Production/NetSpeedMonitor.cs" />
     <Compile Include="../AIClockBridge/Settings.cs" Link="Production/Settings.cs" />
     <Compile Include="../AIClockBridge/WindowsRuntimeHelpers.cs" Link="Production/WindowsRuntimeHelpers.cs" />
   </ItemGroup>

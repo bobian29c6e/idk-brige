@@ -3,7 +3,7 @@ using System.Drawing.Imaging;
 
 namespace AIClockBridge;
 
-// Big-endian RGB565 conversions used by the ESP32-S3 music endpoints.
+// Big-endian RGB565 conversions used by the ESP32-S3 sprite frames.
 // Shared by the cover/text-strip encoders and the mirror cover decoder.
 static class Rgb565
 {

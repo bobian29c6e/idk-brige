@@ -15,6 +15,24 @@ class DeviceInfo
     public string Ip = "";
     public string Ssid = "";
     public string Bridge = "";
+    public string BridgeError = "";
+    public int BridgeFailures, ElapsedMs;
+
+    public string Diagnosis(string expected)
+    {
+        if (BridgeError == "wifi") return "Wi-Fi 已断开";
+        if (Bridge.Length == 0) return "未设置桥接地址";
+        if (expected != null && Bridge != expected) return $"桥接地址不同 · {Bridge}";
+        var reason = BridgeError switch
+        {
+            "connect" => "TCP 连接失败", "timeout" => "响应超时", "http" => "HTTP 错误",
+            "json" => "数据格式错误", "incomplete" => "响应不完整", "transport" => "传输中断",
+            "memory" => "内存不足", "client" => "客户端初始化失败", _ => null
+        };
+        if (reason != null) return $"{reason} ×{BridgeFailures} · {ElapsedMs}ms";
+        if (LastUpdateS < 0) return "等待首次数据";
+        return LastUpdateS > 10 ? $"数据已中断 {LastUpdateS}秒" : "桥接已连接";
+    }
     public string Mode = "codex";
     public string Effective = "codex";
     public string Showing = "";
@@ -33,23 +51,24 @@ class DeviceException : Exception
 
 static class DeviceClient
 {
-    public static readonly string[] AllowedModes = { "codex", "net", "music" };
-    const string HostKey = "device_host";
+    public static readonly string[] AllowedModes = { "codex" };
     const string LastSeenKey = "device_last_seen";
 
     // per-request CancellationTokenSources carry the timeouts (5s info, 8s
     // posts, 30s sprite pull, 60s GIF upload+on-device decode), so the client
     // itself must not impose a shorter global one
-    static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false })
+    static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
         Timeout = Timeout.InfiniteTimeSpan,
     };
 
-    public static string Host
-    {
-        get => Settings.Get(HostKey);
-        set => Settings.Set(HostKey, value);
-    }
+    static readonly DeviceBinding Binding = new(key => Settings.Get(key, null), Settings.Set);
+
+    public static string Host => Binding.Host;
+    public static bool IsManuallySelected => Binding.IsManual;
+    public static void SelectManually(string host) => Binding.SelectManually(host);
+    public static void EnableAutomaticSelection() => Binding.EnableAutomaticSelection();
+    public static bool TryAdoptHost(string host) => Binding.TryAdopt(host);
 
     /// Last LAN address that polled our /status — i.e. the clock itself.
     public static string LastSeenIp
@@ -58,15 +77,14 @@ static class DeviceClient
         set => Settings.Set(LastSeenKey, value);
     }
 
-    public static Uri BaseUrl
+    public static Uri BaseUrl => DeviceUrl(Host);
+
+    internal static Uri DeviceUrl(string host)
     {
-        get
-        {
-            var h = Host.Trim();
-            if (h.Length == 0) return null;
-            return Uri.TryCreate(h.StartsWith("http") ? h : $"http://{h}", UriKind.Absolute,
-                out var uri) ? uri : null;
-        }
+        var h = host.Trim();
+        if (h.Length == 0) return null;
+        return Uri.TryCreate(h.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? h : $"http://{h}",
+            UriKind.Absolute, out var uri) ? uri : null;
     }
 
     static Uri Resolve(string path)
@@ -76,13 +94,13 @@ static class DeviceClient
     }
 
     /// GET /api/info
-    public static async Task<DeviceInfo> FetchInfo()
+    public static async Task<DeviceInfo> FetchInfo(Uri target = null)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         string body;
         try
         {
-            body = await Http.GetStringAsync(Resolve("api/info"), cts.Token);
+            body = await Http.GetStringAsync(new Uri(target ?? BaseUrl ?? throw new DeviceException("未设置设备地址"), "api/info"), cts.Token);
         }
         catch (DeviceException) { throw; }
         catch (Exception e)
@@ -93,11 +111,16 @@ static class DeviceClient
         {
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
+            if (!IsDevice(root)) throw new DeviceException("设备响应解析失败");
             var info = new DeviceInfo
             {
                 Ip = Str(root, "ip"),
                 Ssid = Str(root, "ssid"),
                 Bridge = Str(root, "bridge"),
+                BridgeError = root.TryGetProperty("wifi_connected", out var wifi) && wifi.ValueKind == JsonValueKind.False
+                    ? "wifi" : Str(root, "bridge_error"),
+                BridgeFailures = Int(root, "bridge_failures"),
+                ElapsedMs = Int(root, "bridge_elapsed_ms"),
                 Mode = Str(root, "mode", "codex"),
                 SpriteRev = Int(root, "sprite_rev"),
                 Brightness = Int(root, "brightness", 100),
@@ -124,7 +147,7 @@ static class DeviceClient
         }
     }
 
-    /// POST /api/display  mode=codex|net|music
+    /// POST /api/display  mode=codex
     public static Task SetDisplayMode(string mode)
     {
         if (!AllowedModes.Contains(mode))
@@ -133,12 +156,18 @@ static class DeviceClient
     }
 
     /// POST /api/bridge  host=ip:port
-    public static Task SetBridgeHost(string bridgeHost) =>
-        PostForm("api/bridge", new() { ["host"] = bridgeHost });
+    static string PairingKey(Uri target) => $"paired_bridge.{target.Host}:{target.Port}";
+
+    public static async Task SetBridgeHost(string bridgeHost, Uri target = null)
+    {
+        target ??= BaseUrl ?? throw new DeviceException("未设置设备地址");
+        await PostForm("api/bridge", new() { ["host"] = bridgeHost }, target);
+        Settings.Set(PairingKey(target), bridgeHost);
+    }
 
     /// POST /api/brightness  level=0-100 (0 = backlight off); device persists it
-    public static Task SetBrightness(int level) =>
-        PostForm("api/brightness", new() { ["level"] = level.ToString() });
+    public static Task SetBrightness(int level, Uri target = null) =>
+        PostForm("api/brightness", new() { ["level"] = level.ToString() }, target);
 
     /// POST /sprite/codex  multipart GIF upload — the device decodes
     /// and rescales the GIF on-board, then swaps the animation immediately.
@@ -149,9 +178,14 @@ static class DeviceClient
         await UploadAnimation(gif, frames, slot);
     }
 
-    public static async Task UploadAnimation(byte[] gif, byte[] frames, string slot)
+    public static Task UploadAnimation(byte[] gif, byte[] frames, string slot) =>
+        UploadAnimation(BaseUrl ?? throw new DeviceException("未设置设备地址"), gif, frames, slot);
+
+    internal static async Task UploadAnimation(Uri target, byte[] gif, byte[] frames, string slot,
+        HttpClient client = null)
     {
-        var url = Resolve($"sprite/{slot}");
+        client ??= Http;
+        var url = new Uri(target, $"sprite/{slot}");
         using var content = new MultipartFormDataContent($"aiclock-{Guid.NewGuid()}");
         var filePart = new ByteArrayContent(gif);
         filePart.Headers.ContentType = new MediaTypeHeaderValue("image/gif");
@@ -160,17 +194,20 @@ static class DeviceClient
         HttpResponseMessage resp;
         try
         {
-            resp = await Http.PostAsync(url, content, cts.Token);
+            resp = await client.PostAsync(url, content, cts.Token);
         }
         catch (Exception e)
         {
             throw new DeviceException($"上传失败：{e.Message}");
         }
         using (resp) await ThrowUnlessOk(resp);
-        await UploadFramePackage(frames, slot);
+        await UploadFramePackage(target, frames, slot, client);
     }
 
-    public static async Task UploadFramePackage(byte[] frames, string slot)
+    public static Task UploadFramePackage(byte[] frames, string slot) =>
+        UploadFramePackage(BaseUrl ?? throw new DeviceException("未设置设备地址"), frames, slot, Http);
+
+    static async Task UploadFramePackage(Uri target, byte[] frames, string slot, HttpClient client)
     {
         using var content = new ByteArrayContent(frames);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
@@ -178,7 +215,7 @@ static class DeviceClient
         HttpResponseMessage response;
         try
         {
-            response = await Http.PostAsync(Resolve($"sprite/{slot}/frames"), content, cts.Token);
+            response = await client.PostAsync(new Uri(target, $"sprite/{slot}/frames"), content, cts.Token);
         }
         catch (Exception e)
         {
@@ -193,13 +230,13 @@ static class DeviceClient
     /// GET /sprite/codex — returns the active custom GIF. Built-in
     /// sprites intentionally return 404; the desktop app then uses its bundled
     /// copy of the same default animation.
-    public static async Task<byte[]> FetchSpriteGif(string slot)
+    public static async Task<byte[]> FetchSpriteGif(string slot, Uri target = null)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         byte[] data;
         try
         {
-            data = await Http.GetByteArrayAsync(Resolve($"sprite/{slot}"), cts.Token);
+            data = await Http.GetByteArrayAsync(new Uri(target ?? BaseUrl, $"sprite/{slot}"), cts.Token);
         }
         catch (DeviceException) { throw; }
         catch (Exception e)
@@ -210,21 +247,23 @@ static class DeviceClient
         return data;
     }
 
-    static readonly HashSet<string> SpriteSyncInFlight = new();
 
     public static async Task SyncMissingSpriteFrames(Func<StatusSnapshot> snapshotProvider)
     {
+        var target = BaseUrl;
+        if (target == null) return;
         DeviceInfo info;
-        try { info = await FetchInfo(); }
+        try { info = await FetchInfo(target); }
         catch { return; }
-        CodexDesktopPetSyncCoordinator.Shared.Update(snapshotProvider(), info.CodexFramesReady);
+        if (BaseUrl != target) return;
+        await CodexDesktopPetSyncCoordinator.Shared.Update(snapshotProvider(), info.CodexFramesReady, target);
     }
 
     // MARK: - internals
 
-    static async Task PostForm(string path, Dictionary<string, string> fields)
+    static async Task PostForm(string path, Dictionary<string, string> fields, Uri target = null)
     {
-        var url = Resolve(path);
+        var url = target == null ? Resolve(path) : new Uri(target, path);
         using var content = new FormUrlEncodedContent(fields);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         HttpResponseMessage resp;
@@ -268,16 +307,14 @@ static class DeviceClient
 
     /// Checks whether `ip` answers like our clock (GET /api/info with the
     /// expected JSON shape).
-    public static async Task<bool> VerifyDevice(string ip, double timeoutSeconds = 2)
+    public static async Task<bool> VerifyDevice(string ip, double timeoutSeconds = 2, HttpClient client = null)
     {
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
-            var body = await Http.GetStringAsync($"http://{ip}/api/info", cts.Token);
+            var body = await (client ?? Http).GetStringAsync(new Uri(DeviceUrl(ip), "api/info"), cts.Token);
             using var doc = JsonDocument.Parse(body);
-            return doc.RootElement.TryGetProperty("mode", out var mode)
-                && mode.ValueKind == JsonValueKind.String
-                && doc.RootElement.TryGetProperty("sprite_rev", out _);
+            return IsDevice(doc.RootElement);
         }
         catch
         {
@@ -285,28 +322,35 @@ static class DeviceClient
         }
     }
 
-    /// Finds the clock and pairs (sets Host). Strategy:
-    ///  1. the address that most recently polled our /status (no scanning);
-    ///  2. the currently configured host, re-verified;
-    ///  3. sweep this PC's /24 subnet for /api/info (covers a factory-fresh
-    ///     device that has WiFi but no bridge configured yet).
+    static bool IsDevice(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty("mode", out var mode)
+        && mode.ValueKind == JsonValueKind.String && root.TryGetProperty("sprite_rev", out var revision)
+        && revision.ValueKind == JsonValueKind.Number;
+
+    /// Preserve a manual binding; automatic bindings may follow a changed LAN address.
     public static async Task<string> AutoPair(Action<string> progress)
     {
-        var candidates = new List<string>();
-        if (LastSeenIp.Length > 0) candidates.Add(LastSeenIp);
-        var configured = Host.Split(':')[0];
-        if (configured.Length > 0 && !candidates.Contains(configured)) candidates.Add(configured);
-
-        foreach (var ip in candidates)
+        var configured = Host;
+        var manual = IsManuallySelected;
+        var found = await FindDevice(configured, LastSeenIp, async ip =>
         {
             progress($"验证 {ip}…");
-            if (await VerifyDevice(ip))
-            {
-                Host = ip;
-                return ip;
-            }
-        }
-        return await ScanSubnet(progress);
+            return await VerifyDevice(ip);
+        }, () => ScanSubnet(progress), manual);
+        if (found == null) return null;
+        if (!manual && !TryAdoptHost(found)) return null;
+        return Host == found ? found : null;
+    }
+
+    internal static async Task<string> FindDevice(string configured, string seen,
+        Func<string, Task<bool>> verify, Func<Task<string>> scan, bool manual = true)
+    {
+        // An offline saved device is still the selected device. Another board
+        // answering /api/info is not evidence that its address changed.
+        if (manual && configured.Length > 0) return await verify(configured) ? configured : null;
+        if (seen.Length > 0 && await verify(seen)) return seen;
+        if (configured.Length > 0 && configured != seen && await verify(configured)) return configured;
+        return await scan();
     }
 
     /// Parallel sweep of the local /24 (254 hosts, ~0.8s timeout each,
@@ -342,59 +386,110 @@ static class DeviceClient
             }));
         }
         await Task.WhenAll(tasks);
-        if (found != null) Host = found;
         return found;
     }
 
     // MARK: - pairing watchdog
 
-    /// Stamped on every device poll of our /status|/net|/music (see Program.cs).
-    public static DateTime DevicePollAt = DateTime.MinValue;
+    static readonly DevicePollHistory Polls = new();
+    public static DateTime LastPollAt(Uri target) => Polls.LastPollAt(target?.Host ?? "");
+    public static bool IsCurrentDevicePolling(TimeSpan maxAge) =>
+        DateTime.UtcNow - LastPollAt(BaseUrl) <= maxAge;
 
-    public static bool IsCurrentDevicePolling(TimeSpan maxAge)
+    public static IReadOnlyList<DeviceRow> Devices() => Polls.Rows(BaseUrl?.Host, DateTime.UtcNow);
+
+    public static void ObservePoll(string path, string ip)
     {
-        var host = BaseUrl?.Host ?? "";
-        return host.Length > 0
-            && LastSeenIp == host
-            && DateTime.UtcNow - DevicePollAt <= maxAge;
+        if (path != "/status" && path != "/snapshot") return;
+        if (!IPAddress.TryParse(ip, out var address) || !UsableAddress(address)) return;
+        _ = RecordPoll(ip);
     }
 
-    static bool _healInFlight;
-    static DateTime _lastHealAttempt = DateTime.MinValue;
+    static async Task RecordPoll(string ip)
+    {
+        var target = BaseUrl;
+        var address = target?.Host == ip ? target.AbsoluteUri : ip;
+        if (!await Polls.Record(ip, DateTime.UtcNow, () => VerifyDevice(address))) return;
+        if (IsManuallySelected) return;
+        var current = BaseUrl;
+        if (current != null && current.Host != ip && IsCurrentDevicePolling(DevicePollHistory.OnlineFor)) return;
+        if (current?.Host == ip || TryAdoptHost(ip)) LastSeenIp = ip;
+    }
 
-    /// Self-healing for the fresh-device chicken-and-egg: after a full flash
-    /// erase the clock knows no bridge host, so it never polls us and passive
-    /// discovery never fires. When we haven't heard from the device for a few
-    /// minutes, actively find it (last-seen IP, configured host, then /24
-    /// scan) and, if its bridge is unset or it can't reach the one it has,
-    /// point it at this PC. Called from a 60s timer; the /24 scan is
-    /// rate-limited to once per 5 minutes.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, BridgeRecovery> Checks = new();
+    static readonly SingleFlightGate Discovery = new();
+    static DateTime nextDiscovery;
+    public static string RecoveryStatus(string ip) => Checks.TryGetValue(ip, out var check) ? check.Message : "";
+
     public static async Task HealPairingIfNeeded(int port)
     {
-        if (DateTime.UtcNow - DevicePollAt < TimeSpan.FromMinutes(3)) return; // device is polling us
-        if (_healInFlight || DateTime.UtcNow - _lastHealAttempt < TimeSpan.FromMinutes(5)) return;
-        _healInFlight = true;
-        _lastHealAttempt = DateTime.UtcNow;
+        var selected = BaseUrl;
+        var rows = Devices().ToList();
+        foreach (var key in Settings.KeysWithPrefix("paired_bridge."))
+        {
+            if (!key.EndsWith(":80", StringComparison.Ordinal)) continue;
+            var ip = key["paired_bridge.".Length..^3];
+            if (rows.Any(r => r.Ip == ip) || !IPAddress.TryParse(ip, out var addr) || !UsableAddress(addr)) continue;
+            if (Settings.Get(key) != $"{LocalIPv4ForDevice(ip)}:{port}")
+                rows.Add(new(ip, false, false, ""));
+        }
+        var tasks = rows.Select(row => CheckDevice(row, selected, port)).ToArray();
+        if (!IsManuallySelected && !IsCurrentDevicePolling(TimeSpan.FromMinutes(3)) && Discovery.TryEnter())
+        {
+            try
+            {
+                if (DateTime.UtcNow >= nextDiscovery)
+                {
+                    nextDiscovery = DateTime.UtcNow.AddMinutes(5);
+                    await AutoPair(_ => { });
+                }
+            }
+            finally { Discovery.Exit(); }
+        }
+        await Task.WhenAll(tasks);
+    }
+
+    static async Task CheckDevice(DeviceRow row, Uri selected, int port)
+    {
+        if (!IPAddress.TryParse(row.Ip, out var ip) || !UsableAddress(ip)) return;
+        var target = row.Selected ? selected : DeviceUrl(row.Ip);
+        if (target?.Host != row.Ip) return;
+        var local = LocalIPv4ForDevice(row.Ip);
+        if (local == null) return;
+        var desired = $"{local}:{port}";
+        var key = PairingKey(target);
+        var known = Settings.Get(key);
+        var check = Checks.GetOrAdd(row.Ip, _ => new BridgeRecovery());
+        if (!check.Begin(desired, DateTime.UtcNow, row.Online, known)) return;
         try
         {
-            if (await AutoPair(_ => { }) == null) return;
-            var info = await FetchInfo();
-            var myIp = LocalIPv4ForDevice(Host);
-            if (myIp == null) return;
-            var stale = info.LastUpdateS < 0 || info.LastUpdateS > 60;
-            if (info.Bridge.Length == 0 || stale)
+            var info = await FetchInfo(target);
+            if (info.Ip != row.Ip) { check.Finish("设备地址不符", true); return; }
+            if ((row.Selected && BaseUrl != target) || LocalIPv4ForDevice(row.Ip) != local || info.BridgeError == "wifi"
+                || Settings.Get(key) != known)
             {
-                await SetBridgeHost($"{myIp}:{port}");
-                Console.Error.WriteLine($"[pair] pushed bridge {myIp}:{port} to {info.Ip}");
+                check.Finish("等待网络稳定", false);
+                return;
             }
+            if (info.Bridge == desired)
+            {
+                if (known != desired) Settings.Set(key, desired);
+                check.Finish(info.Diagnosis(desired), info.LastUpdateS < 0 || info.LastUpdateS > 10);
+                return;
+            }
+            if (info.Bridge.Length > 0 && info.Bridge != known) Settings.Set(key, "");
+            if (!BridgeRecovery.ShouldUpdate(info.Bridge, desired, known, BaseUrl == target))
+            {
+                check.Finish(info.Diagnosis(desired), false);
+                return;
+            }
+            await SetBridgeHost(desired, target);
+            check.Finish("地址已更新，等待回连", false);
         }
-        catch (DeviceException)
+        catch (Exception e)
         {
-            // device vanished mid-heal; next tick retries
-        }
-        finally
-        {
-            _healInFlight = false;
+            check.Finish("设备访问失败", true);
+            Console.Error.WriteLine($"[pair] {row.Ip} {e.Message}");
         }
     }
 
@@ -419,12 +514,20 @@ static class DeviceClient
         {
             using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             socket.Connect(new IPEndPoint(target, 80));
-            return (socket.LocalEndPoint as IPEndPoint)?.Address.ToString() ?? LocalIPv4();
+            var local = (socket.LocalEndPoint as IPEndPoint)?.Address;
+            return UsableAddress(local) ? local.ToString() : LocalIPv4();
         }
         catch
         {
             return LocalIPv4();
         }
+    }
+
+    internal static bool UsableAddress(IPAddress address)
+    {
+        if (address?.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address)) return false;
+        var bytes = address.GetAddressBytes();
+        return bytes[0] is > 0 and < 224 && !(bytes[0] == 169 && bytes[1] == 254);
     }
 
     /// Fallback LAN IPv4 of this PC. Prefers an interface with a default
@@ -443,8 +546,7 @@ static class DeviceClient
                     .Any(g => g.Address?.AddressFamily == AddressFamily.InterNetwork);
                 foreach (var addr in props.UnicastAddresses)
                 {
-                    if (addr.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                    if (IPAddress.IsLoopback(addr.Address)) continue;
+                    if (!UsableAddress(addr.Address)) continue;
                     var ip = addr.Address.ToString();
                     if (hasGateway) return ip;
                     best ??= ip;
@@ -457,4 +559,153 @@ static class DeviceClient
         }
         return best;
     }
+}
+
+// Empty manual marker means explicitly automatic; missing marker with an old
+// saved host is conservatively protected until the user requests discovery.
+sealed class DeviceBinding(Func<string, string> read, Action<string, string> write)
+{
+    readonly object _lock = new();
+    public string Host
+    {
+        get { lock (_lock) return read("device_manual_host") is { Length: > 0 } manual
+            ? manual : read("device_host") ?? ""; }
+    }
+    public bool IsManual
+    {
+        get { lock (_lock) return read("device_manual_host") is string manual
+            ? manual.Length > 0 : Host.Length > 0; }
+    }
+    public void SelectManually(string host)
+    {
+        lock (_lock)
+        {
+            write("device_manual_host", host.Trim());
+            write("device_host", host.Trim());
+        }
+    }
+    public void EnableAutomaticSelection()
+    {
+        lock (_lock) write("device_manual_host", "");
+    }
+    public bool TryAdopt(string host)
+    {
+        lock (_lock)
+        {
+            if (IsManual) return false;
+            write("device_manual_host", "");
+            write("device_host", host);
+            return true;
+        }
+    }
+}
+
+record DeviceRow(string Ip, bool Selected, bool Online, string Status);
+
+sealed class DevicePollHistory
+{
+    public static readonly TimeSpan OnlineFor = TimeSpan.FromSeconds(15);
+    readonly object gate = new();
+    readonly Dictionary<string, DateTime> polls = new();
+    readonly Dictionary<string, DateTime> checks = new();
+
+    public void Observe(string host, DateTime at)
+    {
+        lock (gate)
+            if (at > polls.GetValueOrDefault(host)) polls[host] = at;
+    }
+
+    public DateTime LastPollAt(string host)
+    {
+        lock (gate) return polls.GetValueOrDefault(host);
+    }
+
+    public async Task<bool> Record(string ip, DateTime now, Func<Task<bool>> verify)
+    {
+        lock (gate)
+        {
+            if (polls.TryGetValue(ip, out var last) && now - last <= OnlineFor)
+            {
+                Observe(ip, now);
+                return true;
+            }
+            if (now - checks.GetValueOrDefault(ip) < TimeSpan.FromSeconds(30)) return false;
+            checks[ip] = now;
+        }
+        var valid = await verify();
+        if (!valid) return false;
+        lock (gate)
+        {
+            checks.Remove(ip);
+            Observe(ip, now);
+        }
+        return true;
+    }
+
+    static uint NumericAddress(string host) =>
+        IPAddress.TryParse(host, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork
+            ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes()) : uint.MaxValue;
+
+    public IReadOnlyList<DeviceRow> Rows(string selected, DateTime now)
+    {
+        lock (gate)
+        {
+            var rows = new List<DeviceRow>();
+            foreach (var (ip, at) in polls.OrderBy(pair => NumericAddress(pair.Key)))
+            {
+                var age = now - at;
+                var online = age <= OnlineFor;
+                var elapsed = age.TotalSeconds < 60 ? $"{(int)age.TotalSeconds}秒"
+                    : age.TotalMinutes < 60 ? $"{(int)age.TotalMinutes}分钟" : $"{(int)age.TotalHours}小时";
+                rows.Add(new(ip, ip == selected, online, online ? "在线" : $"离线 · {elapsed}前连接"));
+            }
+            if (!string.IsNullOrEmpty(selected) && !polls.ContainsKey(selected))
+                rows.Add(new(selected, true, false, "未收到桥接请求"));
+            return rows;
+        }
+    }
+}
+
+
+sealed class BridgeRecovery
+{
+    readonly object gate = new();
+    string route;
+    DateTime nextCheck;
+    bool busy;
+    int failures;
+    public volatile string Message = "";
+
+    public bool Begin(string address, DateTime now, bool online, string known)
+    {
+        lock (gate)
+        {
+            if (busy) return false;
+            bool changed = route != address;
+            route = address;
+            if (online && known == address)
+            {
+                failures = 0;
+                Message = "";
+                return false;
+            }
+            if (!changed && now < nextCheck) return false;
+            busy = true;
+            return true;
+        }
+    }
+
+    public void Finish(string status, bool failed, DateTime? now = null)
+    {
+        lock (gate)
+        {
+            busy = false;
+            failures = failed ? Math.Min(failures + 1, 9999) : 0;
+            Message = failed ? $"{status} ×{failures}" : status;
+            nextCheck = (now ?? DateTime.UtcNow).AddSeconds(failures >= 3 ? 30 : 10);
+        }
+    }
+
+    public static bool ShouldUpdate(string current, string desired, string known, bool selected) =>
+        !string.IsNullOrEmpty(desired) && current != desired && (current.Length == 0 ? selected : current == known);
 }

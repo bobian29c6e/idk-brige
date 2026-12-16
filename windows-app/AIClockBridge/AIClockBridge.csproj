@@ -1,8 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!-- Windows port of mac-app/: same tray-icon bridge (status server, screen
-       mirror, quota, net speed, now-playing, petdex picker). WinForms + WinRT
-       media APIs; ImageSharp is the one third-party dep, needed because
+       mirror, quota, petdex picker). WinForms; ImageSharp is the one third-party dep, needed because
        System.Drawing cannot decode petdex's WebP spritesheets nor author
        multi-frame GIFs. EnableWindowsTargeting lets the project compile on
        non-Windows hosts too (CI / cross-checks); it only runs on Windows. -->

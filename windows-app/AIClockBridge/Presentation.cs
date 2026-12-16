@@ -2,7 +2,7 @@ namespace AIClockBridge;
 
 public static class Presentation
 {
-    public static string CompactTokenCount(int count)
+    public static string CompactTokenCount(long count)
     {
         var value = Math.Max(0, count);
         if (value >= 1_000_000) return $"{value / 1_000_000.0:F1}M";

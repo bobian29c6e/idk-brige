@@ -21,16 +21,4 @@ public class AssetCodecTests
         Assert.Equal(0x00, data[19]);
     }
 
-    [Fact]
-    public void MusicRleEncodesRepeatedAndLiteralPixels()
-    {
-        var encoded = MusicAssetCodec.EncodeRgb565Rle(new byte[]
-        {
-            0x12, 0x34, 0x12, 0x34, 0xAB, 0xCD,
-        });
-
-        Assert.Equal("OTKRLE1\0", System.Text.Encoding.ASCII.GetString(encoded, 0, 8));
-        Assert.Equal(new byte[] { 6, 0, 0, 0 }, encoded[8..12]);
-        Assert.Equal(new byte[] { 0x81, 0x12, 0x34, 0x00, 0xAB, 0xCD }, encoded[12..]);
-    }
 }

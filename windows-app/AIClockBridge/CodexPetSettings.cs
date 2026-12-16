@@ -50,11 +50,10 @@ public static class CodexPetSettings
         return null;
     }
 
-    public static string DirectSpritePath(string avatarId, IEnumerable<string> paths)
-    {
-        var prefix = $"webview/assets/{avatarId}-spritesheet-";
-        return paths.FirstOrDefault(path =>
-            path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-            && path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase));
-    }
+    public static bool IsSpritePath(string avatarId, string path) =>
+        path.StartsWith($"webview/assets/{avatarId}-spritesheet-", StringComparison.OrdinalIgnoreCase)
+        && path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase);
+
+    public static string DirectSpritePath(string avatarId, IEnumerable<string> paths) =>
+        paths.FirstOrDefault(path => IsSpritePath(avatarId, path));
 }

@@ -24,7 +24,7 @@ sealed record CodexPetState(string Id, int Row, int Frames, int DurationMs)
 
 sealed record CodexPetAnimation(string PetId, string StateId, byte[] Gif, byte[] Frames);
 
-sealed class CodexDesktopPetSource
+class CodexDesktopPetSource
 {
     const int FrameWidth = 192;
     const int FrameHeight = 208;
@@ -36,8 +36,9 @@ sealed class CodexDesktopPetSource
     MinimalAsarArchive _archive;
     string _archivePath;
     string _archiveVersion;
+    DateTime _nextSearch;
 
-    public string SelectedAvatarId() => CodexPetSettings.SelectedAvatarId();
+    public virtual string SelectedAvatarId() => CodexPetSettings.SelectedAvatarId();
 
     public CodexPetState AnimationState(string status, bool needsInput)
     {
@@ -46,21 +47,19 @@ sealed class CodexDesktopPetSource
         {
             "working" or "running" => CodexPetState.Running,
             "waiting" => CodexPetState.Waiting,
+            "waving" => CodexPetState.Waving,
             "failed" or "error" => CodexPetState.Failed,
             "review" or "reviewing" or "thinking" => CodexPetState.Review,
             _ => CodexPetState.Idle,
         };
     }
 
-    public CodexPetAnimation Build(StatusSnapshot snapshot)
+    public virtual CodexPetAnimation Build(StatusSnapshot snapshot)
     {
         var petId = SelectedAvatarId();
         var state = AnimationState(snapshot.Codex.Status, snapshot.Codex.NeedsInput);
         var archive = Archive();
-        var spritePath = FindSpritePath(petId, archive);
-        using var sheet = ImageSharpImage.Load<Rgba32>(archive.ReadFile(spritePath));
-        if (sheet.Width < FrameWidth * Columns || sheet.Height < FrameHeight * Rows)
-            throw new InvalidDataException("Codex pet spritesheet dimensions are invalid");
+        using var sheet = LoadSheet(petId, archive);
 
         var frames = new List<Image<Rgba32>>();
         try
@@ -90,23 +89,49 @@ sealed class CodexDesktopPetSource
         }
     }
 
+    static Image<Rgba32> LoadSheet(string petId, MinimalAsarArchive archive)
+    {
+        var first = FindSpritePath(petId, archive);
+        // New releases include a one-row preview alongside the full animation.
+        var candidates = archive.FilePaths.Where(path =>
+            CodexPetSettings.IsSpritePath(petId, path) && path != first);
+        foreach (var path in candidates.Prepend(first))
+        {
+            var bytes = archive.ReadFile(path);
+            var size = ImageSharpImage.Identify(bytes);
+            if (size.Width >= FrameWidth * Columns && size.Height >= FrameHeight * Rows)
+                return ImageSharpImage.Load<Rgba32>(bytes);
+        }
+        throw new InvalidDataException("Codex pet spritesheet dimensions are invalid");
+    }
+
     MinimalAsarArchive Archive()
     {
         var path = AppAsarPath();
         var version = FileResourceVersion.Token(path);
         if (_archive != null && version == _archiveVersion) return _archive;
-        _archivePath = path;
+        _archive = new MinimalAsarArchive(path);
         _archiveVersion = version;
-        return _archive = new MinimalAsarArchive(path);
+        return _archive;
     }
 
-    public string ResourceVersion() => FileResourceVersion.Token(AppAsarPath());
+    public virtual string ResourceVersion() => FileResourceVersion.Token(AppAsarPath());
 
     string AppAsarPath()
     {
         if (File.Exists(_archivePath)) return _archivePath;
-        return _archivePath = FindAppAsar()
-            ?? throw new FileNotFoundException("未找到 ChatGPT/Codex 官方 app.asar");
+        if (DateTime.UtcNow >= _nextSearch)
+        {
+            _nextSearch = DateTime.UtcNow.AddSeconds(30);
+            _archivePath = FindAppAsar();
+            if (_archivePath != null)
+            {
+                var webview = Path.Combine(Path.GetDirectoryName(_archivePath)!, "webview.asar");
+                if (File.Exists(webview)) _archivePath = webview;
+            }
+            if (_archivePath != null) return _archivePath;
+        }
+        throw new FileNotFoundException("未找到 ChatGPT/Codex 官方 app.asar");
     }
 
     static string FindAppAsar()
@@ -222,60 +247,70 @@ sealed class CodexDesktopPetSyncCoordinator
     public static readonly CodexDesktopPetSyncCoordinator Shared = new(new CodexDesktopPetSource());
     readonly CodexDesktopPetSource _source;
     readonly object _lock = new();
-    string _desired;
     string _synced;
     bool _framesReady = true;
-    bool _inFlight;
+    Task _pending = Task.CompletedTask;
+    readonly Func<Uri> _device;
+    readonly Func<Uri, CodexPetAnimation, Task> _upload;
     CodexPetAnimation _cached;
     DateTime _nextAttempt = DateTime.MinValue;
 
-    CodexDesktopPetSyncCoordinator(CodexDesktopPetSource source) => _source = source;
-
-    public void Update(StatusSnapshot snapshot, bool? deviceFramesReady = null)
+    internal CodexDesktopPetSyncCoordinator(CodexDesktopPetSource source,
+        Func<Uri> device = null, Func<Uri, CodexPetAnimation, Task> upload = null)
     {
+        _source = source;
+        _device = device ?? (() => DeviceClient.BaseUrl);
+        _upload = upload ?? ((target, value) => DeviceClient.UploadAnimation(
+            target, value.Gif, value.Frames, "codex"));
+    }
+
+    Uri _retryDevice;
+
+    public Task Update(StatusSnapshot snapshot, bool? deviceFramesReady = null, Uri expectedDevice = null)
+    {
+        var device = _device();
+        if (device == null || (expectedDevice != null && device != expectedDevice)) return Task.CompletedTask;
         var petId = _source.SelectedAvatarId();
         var state = _source.AnimationState(snapshot.Codex.Status, snapshot.Codex.NeedsInput);
         string target;
-        try { target = $"{petId}|{state.Id}|{_source.ResourceVersion()}"; }
+        try { target = $"{device.AbsoluteUri}|{petId}|{state.Id}|{_source.ResourceVersion()}"; }
         catch (Exception error)
         {
             Console.Error.WriteLine($"[pet] 未找到官方 Codex 宠物资源: {error.Message}");
-            return;
+            return Task.CompletedTask;
         }
         lock (_lock)
         {
-            _desired = target;
             if (deviceFramesReady.HasValue) _framesReady = deviceFramesReady.Value;
-            if (_inFlight || DateTime.UtcNow < _nextAttempt || (_synced == target && _framesReady)) return;
-            _inFlight = true;
-        }
-        _ = Task.Run(async () =>
-        {
-            try
+            if (!_pending.IsCompleted || (_retryDevice == device && DateTime.UtcNow < _nextAttempt) || (_synced == target && _framesReady)) return _pending;
+            return _pending = Task.Run(async () =>
             {
-                var animation = await OfficialPetSyncPipeline.Publish(
-                    () => _source.Build(snapshot),
-                    value =>
-                    {
-                        lock (_lock) _cached = value;
-                    },
-                    value => DeviceClient.UploadAnimation(value.Gif, value.Frames, "codex"));
-                lock (_lock)
+                try
                 {
-                    _synced = target;
-                    _framesReady = true;
+                    var animation = await OfficialPetSyncPipeline.Publish(
+                        () => _source.Build(snapshot),
+                        value =>
+                        {
+                            lock (_lock) _cached = value;
+                        },
+                        value => _upload(device, value));
+                    lock (_lock)
+                    {
+                        _synced = target;
+                        _framesReady = true;
+                    }
                 }
-            }
-            catch (Exception error)
-            {
-                Console.Error.WriteLine($"[pet] 官方 Codex 宠物同步失败: {error.Message}");
-                lock (_lock) _nextAttempt = DateTime.UtcNow.AddSeconds(30);
-            }
-            finally
-            {
-                lock (_lock) _inFlight = false;
-            }
-        });
+                catch (Exception error)
+                {
+                    Console.Error.WriteLine($"[pet] 官方 Codex 宠物同步失败: {error.Message}");
+                    lock (_lock)
+                    {
+                        _retryDevice = device;
+                        _nextAttempt = DateTime.UtcNow.AddSeconds(30);
+                    }
+                }
+            });
+        }
     }
 
     public byte[] Gif(StatusSnapshot snapshot)

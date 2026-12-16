@@ -32,9 +32,15 @@ static class Settings
         }
     }
 
-    public static string Get(string key)
+    public static string[] KeysWithPrefix(string prefix)
     {
-        lock (Lock) return Values.TryGetValue(key, out var v) ? v : "";
+        lock (Lock) return Values.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)
+            && Values[k]?.Length > 0).ToArray();
+    }
+
+    public static string Get(string key, string fallback = "")
+    {
+        lock (Lock) return Values.TryGetValue(key, out var v) ? v : fallback;
     }
 
     public static void Set(string key, string value)

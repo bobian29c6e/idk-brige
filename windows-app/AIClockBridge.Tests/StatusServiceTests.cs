@@ -43,7 +43,6 @@ public class StatusServiceTests
             () => (new ClaudeStatus(), new CodexStatus { Status = "idle" }),
             () => Volatile.Read(ref active) ? "working" : null);
         service.Usage = new UsageFetcher();
-        service.MusicPlayingProvider = () => false;
         var refresh = typeof(StatusService).GetMethod("RefreshCodexLifecycleStatus",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 

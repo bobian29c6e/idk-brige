@@ -40,7 +40,6 @@ class StatusSnapshot
     public ClaudeStatus Claude = new();
     public CodexStatus Codex = new();
     public long Ts;
-    public bool MusicPlaying;
 
     /// Serializes to the exact JSON shape the firmware's parseStatusJson expects.
     public byte[] ToJson()
@@ -50,7 +49,6 @@ class StatusSnapshot
         {
             w.WriteStartObject();
             w.WriteNumber("ts", Ts);
-            w.WriteBoolean("music_playing", MusicPlaying);
             w.WriteStartObject("codex");
             w.WriteString("status", Codex.Status);
             w.WriteNumber("tokens_today", Codex.TokensToday);
@@ -93,7 +91,6 @@ class StatusSnapshot
             Claude = (ClaudeStatus)Claude.MemberwiseCloneOf(),
             Codex = (CodexStatus)Codex.MemberwiseCloneOf(),
             Ts = Ts,
-            MusicPlaying = MusicPlaying,
         };
     }
 }
@@ -126,9 +123,6 @@ sealed class StatusService
     /// log-derived values remain the fallback for offline use.
     public UsageFetcher Usage;
 
-    /// Whether audio is playing right now. Music data is exposed to the
-    /// device, but the user still selects the music page manually.
-    public Func<bool> MusicPlayingProvider;
 
     // Hook-pushed live state (POST /event from Claude Code / Codex hooks).
     // Events beat the mtime heuristic while fresh: "working" for up to 10min
@@ -251,7 +245,6 @@ sealed class StatusService
     {
         bool shouldRefresh;
         bool shouldRefreshLifecycle;
-        Func<bool> playingProvider;
         StatusSnapshot snap;
         lock (_lock)
         {
@@ -291,9 +284,7 @@ sealed class StatusService
             snap.Codex.Status = OverrideCodexStatus(snap.Codex.Status, _codexEvent, now);
             snap.Claude.NeedsInput = NeedsInput(_claudeNeedsInputAt, now);
             snap.Codex.NeedsInput = NeedsInput(_codexNeedsInputAt, now);
-            playingProvider = MusicPlayingProvider;
         }
-        snap.MusicPlaying = playingProvider?.Invoke() ?? false;
         if (shouldRefresh) _ = Task.Run(RefreshBaseStatus);
         if (shouldRefreshLifecycle) _ = Task.Run(RefreshCodexLifecycleStatus);
         return snap;

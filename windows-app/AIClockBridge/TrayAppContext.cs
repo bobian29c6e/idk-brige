@@ -16,16 +16,18 @@ sealed class TrayAppContext : ApplicationContext
     readonly MirrorForm _mirror;
     readonly ContextMenuStrip _menu = new();
 
+    readonly ToolStripMenuItem _devices = new("已连接设备（0）");
+    readonly System.Windows.Forms.Timer _deviceTimer = new() { Interval = 1000 };
+    int _selectionVersion;
     readonly ToolStripMenuItem _codexUsageItem = new("Codex …") { Enabled = false };
     readonly ToolStripMenuItem _deviceInfoItem = new("设备：未设置") { Enabled = false };
 
-    public TrayAppContext(StatusService service, UsageFetcher usage, NetSpeedMonitor netMonitor,
-                          NowPlayingMonitor nowPlaying, int port)
+    public TrayAppContext(StatusService service, UsageFetcher usage, int port)
     {
         _service = service;
         _usage = usage;
         _port = port;
-        _mirror = new MirrorForm(service, netMonitor, nowPlaying);
+        _mirror = new MirrorForm(service);
 
         BuildMenu();
         _trayIcon = new NotifyIcon
@@ -39,25 +41,37 @@ sealed class TrayAppContext : ApplicationContext
         {
             if (e.Button == MouseButtons.Left) _mirror.Toggle();
         };
+        Application.ApplicationExit += (_, _) =>
+        {
+            _deviceTimer.Dispose();
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        };
         _menu.Opening += (_, _) =>
         {
             _usage.Refresh();
             RefreshUsageLines();
+            RefreshDevices();
+            _deviceTimer.Start();
             _ = RefreshDeviceSection();
         };
+        _deviceTimer.Tick += (_, _) => RefreshDevices();
+        _menu.Closed += (_, _) => _deviceTimer.Stop();
         _usage.OnUpdate = RefreshUsageLines;
+        EventHandler firstIdle = null;
+        firstIdle = async (_, _) =>
+        {
+            Application.Idle -= firstIdle;
+            await AutoPairAction();
+        };
+        Application.Idle += firstIdle;
     }
 
     /// User-supplied device logo (bezel + dark screen + smiley + green status
     /// dot). Full-color, matching the Mac menu-bar icon.
     static Icon TrayIconFromAsset()
     {
-        using var bmp = new Bitmap(MirrorControl.LoadAsset("happy-mac.png"),
-                                   new Size(32, 32));
-        var handle = bmp.GetHicon();
-        // clone so the icon owns its data; the GetHicon handle would leak
-        // otherwise but a single tray icon for the app lifetime is fine
-        return Icon.FromHandle(handle);
+        return Icon.ExtractAssociatedIcon(Environment.ProcessPath) ?? SystemIcons.Application;
     }
 
     // MARK: - menu construction
@@ -68,7 +82,8 @@ sealed class TrayAppContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
 
         _menu.Items.Add(_deviceInfoItem);
-        _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[0], async (_, _) => await AutoPairAction()));
+        _menu.Items.Add(_devices);
+        _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[0], async (_, _) => await AutoPairAction(explicitRequest: true)));
         _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[1], async (_, _) => await SetDeviceAddress()));
         _menu.Items.Add(MakeItem(BridgeMenuContract.VisibleCommands[2], async (_, _) => await PointBridgeHere()));
         _menu.Items.Add(new ToolStripSeparator());
@@ -89,6 +104,45 @@ sealed class TrayAppContext : ApplicationContext
     }
 
     // MARK: - refresh
+
+    void RefreshDevices()
+    {
+        var rows = DeviceClient.Devices();
+        _devices.Text = $"已连接设备（{rows.Count(row => row.Online)}）";
+        var items = _devices.DropDownItems;
+        if (rows.Count == 0)
+        {
+            if (items.Count == 0) items.Add(new ToolStripMenuItem("尚无 ESP 连接") { Enabled = false });
+            return;
+        }
+        if (!items.Cast<ToolStripItem>().Select(item => item.Tag as string).SequenceEqual(rows.Select(row => row.Ip)))
+        {
+            foreach (var old in items.Cast<ToolStripItem>().ToArray()) old.Dispose();
+            foreach (var row in rows)
+            {
+                var item = MakeItem(row.Ip, SelectListedDevice);
+                item.Tag = row.Ip;
+                items.Add(item);
+            }
+        }
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i];
+            var item = (ToolStripMenuItem)items[i];
+            var detail = DeviceClient.RecoveryStatus(row.Ip);
+            item.Text = $"{row.Ip} · {row.Status}" + (!row.Online && detail.Length > 0 ? " · " + detail : "") + (row.Selected ? " · 当前控制" : "");
+            item.Checked = row.Selected;
+        }
+    }
+
+    async void SelectListedDevice(object sender, EventArgs args)
+    {
+        if (sender is not ToolStripMenuItem { Tag: string ip }) return;
+        _selectionVersion++;
+        var address = DeviceClient.BaseUrl?.Host == ip ? DeviceClient.Host : ip;
+        DeviceClient.SelectManually(address);
+        await RefreshDeviceSection();
+    }
 
     void RefreshUsageLines()
     {
@@ -137,47 +191,46 @@ sealed class TrayAppContext : ApplicationContext
         }
         catch (Exception)
         {
+            if (DeviceClient.Host != host) return;
             _deviceInfoItem.Text = $"设备：{host}（无法连接）";
-            // self-heal: the device may have moved to a new DHCP address;
-            // if it recently polled us from a different IP, adopt that.
             var seen = DeviceClient.LastSeenIp;
-            if (seen.Length > 0 && !host.StartsWith(seen) && await DeviceClient.VerifyDevice(seen))
-            {
-                DeviceClient.Host = seen;
+            if (!DeviceClient.IsManuallySelected && seen.Length > 0
+                && DeviceClient.BaseUrl?.Host != seen && await DeviceClient.VerifyDevice(seen)
+                && DeviceClient.Host == host && DeviceClient.TryAdoptHost(seen))
                 await RefreshDeviceSection();
-            }
             return;
         }
+        if (DeviceClient.Host != host) return;
         var sprites = new[] { info.CodexCustomSprite ? "X:自定义" : "X:默认" };
-        var showing = info.Mode == "net" ? "网速"
-            : info.Mode == "music" ? "音乐"
-            : "Codex";
-        var bridgeState = DeviceClient.IsCurrentDevicePolling(TimeSpan.FromSeconds(10))
-            ? "桥接已连接"
-            : "设备可访问，桥接未回连";
+        var showing = "Codex";
+        var local = DeviceClient.LocalIPv4ForDevice(host);
+        var bridgeState = info.Diagnosis(local == null ? null : $"{local}:{_port}");
+        if (bridgeState == "桥接已连接" && !DeviceClient.IsCurrentDevicePolling(DevicePollHistory.OnlineFor))
+            bridgeState = "设备可访问，桥接未回连";
         _deviceInfoItem.Text =
             $"设备：{info.Ip} · {bridgeState} · 正在显示 {showing} · {string.Join(" ", sprites)}";
     }
 
     // MARK: - pairing
 
-    async Task AutoPairAction()
+    async Task AutoPairAction(bool explicitRequest = false)
     {
+        var version = ++_selectionVersion;
+        if (explicitRequest) DeviceClient.EnableAutomaticSelection();
         _deviceInfoItem.Text = "设备：正在查找…";
-        var ip = await DeviceClient.AutoPair(msg => _deviceInfoItem.Text = $"设备：{msg}");
+        var ip = await DeviceClient.AutoPair(msg =>
+        {
+            if (version == _selectionVersion) _deviceInfoItem.Text = $"设备：{msg}";
+        });
+        if (version != _selectionVersion) return;
         if (ip != null)
         {
-            try
-            {
-                var (bridge, connected) = await PairBridgeHere();
-                await ShowPairingResult(ip, bridge, connected);
-            }
-            catch (Exception e)
-            {
-                Toast("找到设备，但桥接设置失败", e.Message);
-            }
+            if (DeviceClient.Host == ip && explicitRequest)
+                await PointBridgeHere();
+            else if (!explicitRequest)
+                await DeviceClient.HealPairingIfNeeded(_port);
         }
-        else
+        else if (explicitRequest)
         {
             Toast("未找到设备", """
                 局域网内没有发现 ESP32-S3 时钟。请确认：
@@ -197,22 +250,23 @@ sealed class TrayAppContext : ApplicationContext
             "ESP32-S3 时钟的 IP（设备开机时屏幕上会显示，例如 192.168.1.50）",
             DeviceClient.Host, "192.168.1.50");
         if (input == null) return;
-        DeviceClient.Host = input.Trim();
-        if (!await DeviceClient.VerifyDevice(DeviceClient.Host.Split(':')[0]))
+        var version = ++_selectionVersion;
+        var address = DeviceClient.DeviceUrl(input);
+        if (address == null || address.Scheme != Uri.UriSchemeHttp || address.UserInfo.Length > 0
+            || address.PathAndQuery != "/" || address.Fragment.Length > 0)
         {
-            Toast("连接失败", "该地址不是可访问的 ESP32-S3 时钟");
-            await RefreshDeviceSection();
+            Toast("设备地址无效", "请输入 ESP 的 IP 地址，例如 192.168.1.50。");
             return;
         }
-        try
+        var valid = await DeviceClient.VerifyDevice(input);
+        if (version != _selectionVersion) return;
+        if (!valid)
         {
-            var (bridge, connected) = await PairBridgeHere();
-            await ShowPairingResult(DeviceClient.BaseUrl?.Host ?? DeviceClient.Host, bridge, connected);
+            Toast("连接失败", "无法确认该地址是 ESP32-S3 时钟，已保留原设备。");
+            return;
         }
-        catch (Exception e)
-        {
-            Toast("设备可访问，但桥接设置失败", e.Message);
-        }
+        DeviceClient.SelectManually(input);
+        await PointBridgeHere();
         await RefreshDeviceSection();
     }
 
@@ -259,97 +313,48 @@ sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    async Task PointBridgeHere()
+    async Task PointBridgeHere(bool interactive = true)
     {
-        try
+        var version = _selectionVersion;
+        var target = DeviceClient.BaseUrl;
+        bool Current() => version == _selectionVersion && target == DeviceClient.BaseUrl;
+        if (target == null)
         {
-            var (bridge, connected) = await PairBridgeHere();
-            await ShowPairingResult(DeviceClient.BaseUrl?.Host ?? DeviceClient.Host, bridge, connected);
-        }
-        catch (Exception e)
-        {
-            Toast("设置失败", e.Message);
-        }
-    }
-
-    async Task<(string bridge, bool connected)> PairBridgeHere()
-    {
-        var ip = DeviceClient.LocalIPv4ForDevice(DeviceClient.Host);
-        if (ip == null) throw new DeviceException("无法确定连接 ESP 所使用的本机局域网 IP");
-        var bridge = $"{ip}:{_port}";
-        var started = DateTime.UtcNow;
-        await DeviceClient.SetBridgeHost(bridge);
-        for (var i = 0; i < 8; i++)
-        {
-            await Task.Delay(500);
-            if (DeviceClient.DevicePollAt >= started
-                && DeviceClient.IsCurrentDevicePolling(TimeSpan.FromSeconds(5)))
-                return (bridge, true);
-        }
-        return (bridge, false);
-    }
-
-    async Task ShowPairingResult(string device, string bridge, bool connected)
-    {
-        if (connected)
-        {
-            Toast("桥接成功", $"ESP {device} 已连接本机桥接 {bridge}");
+            if (interactive) Toast("未选择设备", "请先选择或设置设备地址。");
             return;
         }
-
-        var repair = MessageBox.Show(
-            $"ESP 可以访问，但尚未连接本机 {bridge}。\n\n是否自动添加仅允许本地子网访问 TCP 8765 的 Windows 防火墙规则，然后重试？",
-            "设备已配置，但桥接未回连",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning);
-        if (repair != DialogResult.Yes) return;
-
         try
         {
-            await AddFirewallRule();
-            var (retryBridge, retryConnected) = await PairBridgeHere();
-            if (retryConnected)
-                Toast("桥接成功", $"ESP {device} 已连接本机桥接 {retryBridge}");
-            else
-                Toast("仍未回连", "防火墙规则已添加，但 ESP 仍未回连。请检查路由器是否开启了客户端隔离。");
+            var ip = DeviceClient.LocalIPv4ForDevice(target.Host);
+            if (ip == null) throw new DeviceException("无法确定连接 ESP 所使用的本机局域网 IP");
+            var bridge = $"{ip}:{_port}";
+            for (int attempt = 0; attempt < 2 && Current(); attempt++)
+            {
+                var started = DateTime.UtcNow;
+                await DeviceClient.SetBridgeHost(bridge, target);
+                for (int i = 0; i < 30 && Current(); i++)
+                {
+                    await Task.Delay(500);
+                    if (!Current()) return;
+                    if (DeviceClient.LastPollAt(target) < started) continue;
+                    if (interactive) Toast("桥接成功", $"ESP {target.Host} 已连接本机桥接 {bridge}");
+                    return;
+                }
+                if (!interactive || !Current()) return;
+            }
+            if (Current()) Toast("设备尚未连接", $"尚未收到 {target.Host} 的数据请求，请检查 Wi-Fi 和网络权限。");
         }
         catch (Exception e)
         {
-            Toast("防火墙修复失败", e.Message);
+            if (interactive && Current()) Toast("设置失败", e.Message);
         }
-    }
-
-    static async Task AddFirewallRule()
-    {
-        var program = (Environment.ProcessPath ?? "").Replace("'", "''");
-        var script = "$program='" + program + "';"
-            + "Get-NetFirewallApplicationFilter -PolicyStore ActiveStore |"
-            + "Where-Object {$_.Program -ieq $program} |"
-            + "Get-NetFirewallRule | Where-Object Action -eq Block | Remove-NetFirewallRule;"
-            + "Get-NetFirewallRule -DisplayName 'AI Clock Bridge (LAN)' -ErrorAction SilentlyContinue | Remove-NetFirewallRule;"
-            + "New-NetFirewallRule -DisplayName 'AI Clock Bridge (LAN)' -Direction Inbound -Action Allow "
-            + "-Protocol TCP -LocalPort 8765 -RemoteAddress LocalSubnet -Profile Any | Out-Null";
-        var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
-        var start = new ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            Arguments = $"-NoProfile -NonInteractive -EncodedCommand {encoded}",
-            UseShellExecute = true,
-            Verb = "runas",
-            WindowStyle = ProcessWindowStyle.Hidden,
-        };
-        using var process = Process.Start(start)
-            ?? throw new DeviceException("无法启动 Windows 防火墙设置");
-        await process.WaitForExitAsync();
-        if (process.ExitCode != 0)
-            throw new DeviceException($"Windows 防火墙设置未完成（错误码 {process.ExitCode}）");
     }
 
     void ShowAddress()
     {
         var ip = DeviceClient.LocalIPv4ForDevice(DeviceClient.Host) ?? "<本机局域网IP>";
         Toast("桥接服务地址",
-              $"http://{ip}:{_port}/status\n\n设备端 Bridge host 填：{ip}:{_port}");
+              $"ESP 状态：http://{ip}:{_port}/status\n手表状态：http://{ip}:{_port}/watch/status\n\n设备端 Bridge host 填：{ip}:{_port}");
     }
 
     static void Toast(string title, string text)

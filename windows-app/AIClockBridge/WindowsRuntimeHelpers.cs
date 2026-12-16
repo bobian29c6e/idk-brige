@@ -32,7 +32,8 @@ static class AppAsarLocator
             catch { }
             try
             {
-                foreach (var child in Directory.EnumerateDirectories(directory)) pending.Push(child);
+                foreach (var child in Directory.EnumerateDirectories(directory))
+                    if (!File.GetAttributes(child).HasFlag(FileAttributes.ReparsePoint)) pending.Push(child);
             }
             catch { }
         }
@@ -133,17 +134,22 @@ sealed class LatestFileTracker : IDisposable
             if (write < _latestWrite) return;
             _latestWrite = write;
             _latestPath = path;
-            _scanned = true;
         }
     }
 
-    public IReadOnlyList<string> RecentPaths(TimeSpan maxAge)
+    public IReadOnlyList<string> RecentPaths(TimeSpan maxAge) => PathsSince(DateTime.UtcNow - maxAge);
+
+    internal DateTime LastObservedAt(string path)
+    {
+        lock (_lock) return _observed.TryGetValue(path, out var at) ? at : DateTime.MinValue;
+    }
+
+    internal IReadOnlyList<string> PathsSince(DateTime cutoff)
     {
         EnsureWatcher();
         lock (_lock)
         {
             if (!_scanned) ScanLocked();
-            var cutoff = DateTime.UtcNow - maxAge;
             return _observed.Where(entry => entry.Value >= cutoff && File.Exists(entry.Key))
                 .Select(entry => entry.Key).ToArray();
         }
