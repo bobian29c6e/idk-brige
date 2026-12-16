@@ -31,6 +31,7 @@ STUBS = r'''
 #include "otakulink_log_policy.h"
 typedef int esp_err_t;
 #define ESP_OK 0
+#define ota_busy() false
 #define ESP_FAIL -1
 #define ESP_ERR_INVALID_ARG 1
 #define ESP_ERR_HTTPD_RESULT_TRUNC 2

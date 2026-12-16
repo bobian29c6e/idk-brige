@@ -359,6 +359,9 @@ static esp_err_t recent_handler(httpd_req_t *req)
     xSemaphoreGive(s_lock);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    char query[24];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK && !strcmp(query, "download=1"))
+        httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=otakulink-recent.log");
     esp_err_t err = httpd_resp_send(req, copy, length);
     free(copy);
     return err;

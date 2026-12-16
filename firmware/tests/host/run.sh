@@ -20,3 +20,4 @@ cc -std=c11 -Wall -Wextra -Werror \
 
 python3 "$ROOT/tests/host/check_io_regressions.py"
 python3 "$ROOT/tests/host/check_bridge.py"
+python3 "$ROOT/tests/host/check_pet.py"

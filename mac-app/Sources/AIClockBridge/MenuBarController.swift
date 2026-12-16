@@ -196,6 +196,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 return
             }
             let capable = UpgradeSession.valid(info.otaID)
+            sub.items[3].identifier = capable ? NSUserInterfaceItemIdentifier(info.otaID) : nil
             sub.items[1].title = "固件版本  " + info.firmware
             sub.items[4].title = capable ? "固件升级…" : "需要首次有线升级"
             for action in sub.items.suffix(2) {
@@ -208,7 +209,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func deviceAction(_ sender: NSMenuItem) {
         guard let ip = sender.representedObject as? String else { return }
         if sender.tag < 4 {
-            if let url = URL(string: "http://\(ip)/logs" + (sender.tag == 3 ? "#files" : "")) {
+            let path = sender.tag == 3 ? (sender.identifier == nil ? "logs#files" : "api/logs/recent?download=1") : "logs"
+            if let url = URL(string: "http://\(ip)/" + path) {
                 NSWorkspace.shared.open(url)
             }
             return
@@ -270,7 +272,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             guard let self = self, DeviceClient.host == host else { return }
             switch result {
             case let .success(info):
-                let sprites = [info.codexCustomSprite ? "X:自定义" : "X:默认"]
+                let sprites = [info.petSpaceError ? "桌宠空间不足，请插入 SD 卡并重启" : info.codexCustomSprite ? "X:自定义" : "X:默认"]
                 let showing = "Codex"
                 let expected = DeviceClient.localIPv4().map { "\($0):\(self.port)" }
                 let diagnosis = info.diagnosis(expected: expected)

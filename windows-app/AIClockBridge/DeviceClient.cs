@@ -13,6 +13,7 @@ namespace AIClockBridge;
 class DeviceInfo
 {
     public string Ip = "";
+    public bool PetSpaceError;
     public string Firmware = "", OtaId = "";
     public string Ssid = "";
     public string Bridge = "";
@@ -116,6 +117,7 @@ static class DeviceClient
             var info = new DeviceInfo
             {
                 Ip = Str(root, "ip"),
+                PetSpaceError = root.TryGetProperty("pet_space_error", out var space) && space.ValueKind == JsonValueKind.True,
                 Firmware = Str(root, "firmware"),
                 OtaId = root.TryGetProperty("ota", out var ota) && ota.ValueKind == JsonValueKind.True
                     ? Str(root, "device_id") : "",
@@ -191,6 +193,8 @@ static class DeviceClient
         client ??= Http;
         var url = new Uri(target, $"sprite/{slot}");
         using var content = new MultipartFormDataContent($"aiclock-{Guid.NewGuid()}");
+        string transaction = Guid.NewGuid().ToString();
+        content.Headers.Add("X-Pet-Transaction", transaction);
         var filePart = new ByteArrayContent(gif);
         filePart.Headers.ContentType = new MediaTypeHeaderValue("image/gif");
         content.Add(filePart, "file", "pet.gif");
@@ -205,15 +209,16 @@ static class DeviceClient
             throw new DeviceException($"上传失败：{e.Message}");
         }
         using (resp) await ThrowUnlessOk(resp);
-        await UploadFramePackage(target, frames, slot, client);
+        await UploadFramePackage(target, frames, slot, client, transaction);
     }
 
     public static Task UploadFramePackage(byte[] frames, string slot) =>
         UploadFramePackage(BaseUrl ?? throw new DeviceException("未设置设备地址"), frames, slot, Http);
 
-    static async Task UploadFramePackage(Uri target, byte[] frames, string slot, HttpClient client)
+    static async Task UploadFramePackage(Uri target, byte[] frames, string slot, HttpClient client, string transaction = null)
     {
         using var content = new ByteArrayContent(frames);
+        if (transaction != null) content.Headers.Add("X-Pet-Transaction", transaction);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         HttpResponseMessage response;

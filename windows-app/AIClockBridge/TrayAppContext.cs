@@ -126,12 +126,12 @@ sealed class TrayAppContext : ApplicationContext
                 var item = new ToolStripMenuItem(ip);
                 var select = MakeItem("设为当前控制设备", SelectListedDevice);
                 select.Tag = ip;
+                string id = "";
                 item.DropDownItems.Add(select);
                 var version = new ToolStripMenuItem("正在读取版本…") { Enabled = false };
                 item.DropDownItems.Add(version);
-                item.DropDownItems.Add(MakeItem("查看设备日志", (_, _) => OpenLogs(ip, "")));
-                item.DropDownItems.Add(MakeItem("下载设备日志", (_, _) => OpenLogs(ip, "#files")));
-                string id = "";
+                item.DropDownItems.Add(MakeItem("查看设备日志", (_, _) => OpenLogs(ip, "logs")));
+                item.DropDownItems.Add(MakeItem("下载设备日志", (_, _) => OpenLogs(ip, UpgradeSession.Valid(id) ? "api/logs/recent?download=1" : "logs#files")));
                 var update = MakeItem("固件升级…", (_, _) => OpenUpgrade(ip, id, false));
                 var manage = MakeItem("管理升级授权…", (_, _) => OpenUpgrade(ip, id, true));
                 item.DropDownItems.Add(update);
@@ -167,7 +167,7 @@ sealed class TrayAppContext : ApplicationContext
     static void OpenLogs(string ip, string fragment)
     {
         if (System.Net.IPAddress.TryParse(ip, out _))
-            Process.Start(new ProcessStartInfo($"http://{ip}/logs{fragment}") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo($"http://{ip}/{fragment}") { UseShellExecute = true });
     }
 
     void OpenUpgrade(string ip, string id, bool manage)
@@ -247,7 +247,7 @@ sealed class TrayAppContext : ApplicationContext
             return;
         }
         if (DeviceClient.Host != host) return;
-        var sprites = new[] { info.CodexCustomSprite ? "X:自定义" : "X:默认" };
+        var sprites = new[] { info.PetSpaceError ? "桌宠空间不足，请插入 SD 卡并重启" : info.CodexCustomSprite ? "X:自定义" : "X:默认" };
         var showing = "Codex";
         var local = DeviceClient.LocalIPv4ForDevice(host);
         var bridgeState = info.Diagnosis(local == null ? null : $"{local}:{_port}");

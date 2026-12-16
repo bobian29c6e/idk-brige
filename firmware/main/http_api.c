@@ -124,6 +124,7 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "wifi_connected", network.connected);
     cJSON_AddBoolToObject(root, "provisioning", network.provisioning);
     cJSON_AddNumberToObject(root, "setup_countdown_s", network.setup_countdown_s);
+    cJSON_AddBoolToObject(root, "pet_space_error", otakulink_sprite_space_error());
     cJSON_AddNumberToObject(root, "sprite_rev", state->sprite_rev);
 
     cJSON *codex = cJSON_AddObjectToObject(root, "codex");
@@ -251,6 +252,7 @@ static esp_err_t brightness_handler(httpd_req_t *req)
 
 static esp_err_t wifi_handler(httpd_req_t *req)
 {
+    if (ota_busy()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA busy");
     log_setup_request(req, "wifi_submit");
     char body[3 * (32 + 63) + sizeof("ssid=&password=")];
     char ssid[33];
@@ -332,6 +334,7 @@ static void restart_task(void *argument)
 
 static esp_err_t wifi_reset_handler(httpd_req_t *req)
 {
+    if (ota_busy()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA busy");
     ESP_RETURN_ON_ERROR(otakulink_network_reset_credentials(), TAG, "清除 Wi-Fi 失败");
     esp_err_t err = send_ok(req);
     xTaskCreate(restart_task, "wifi_reset", 2048, NULL, 5, NULL);
@@ -411,7 +414,9 @@ static esp_err_t sprite_upload_handler(httpd_req_t *req)
                                   : "invalid GIF file";
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, message);
     }
-    esp_err_t err = otakulink_sprite_save(gif, gif_size);
+    char token[40] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-Pet-Transaction", token, sizeof(token)) != ESP_OK) token[0] = 0;
+    esp_err_t err = otakulink_sprite_update(false, gif, gif_size, token);
     free(body);
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -479,7 +484,9 @@ static esp_err_t sprite_frames_upload_handler(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                    "invalid RGB565 sprite frame package");
     }
-    esp_err_t err = otakulink_sprite_frames_save(body, received);
+    char token[40] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-Pet-Transaction", token, sizeof(token)) != ESP_OK) token[0] = 0;
+    esp_err_t err = otakulink_sprite_update(true, body, received, token);
     free(body);
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,

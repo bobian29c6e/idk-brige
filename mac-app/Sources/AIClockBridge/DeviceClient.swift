@@ -5,6 +5,7 @@ import Foundation
 // available straight from the menu bar. Device address persists in defaults.
 
 struct DeviceInfo {
+    var petSpaceError = false
     var firmware = ""
     var otaID = ""
     var ip = ""
@@ -29,6 +30,7 @@ struct DeviceInfo {
                           userInfo: [NSLocalizedDescriptionKey: "设备响应解析失败"])
         }
         var info = DeviceInfo()
+        info.petSpaceError = obj["pet_space_error"] as? Bool == true
         info.firmware = obj["firmware"] as? String ?? ""
         if obj["ota"] as? Bool == true { info.otaID = obj["device_id"] as? String ?? "" }
         info.ip = obj["ip"] as? String ?? ""
@@ -198,6 +200,8 @@ final class DeviceClient {
         var req = URLRequest(url: base.appendingPathComponent("sprite/\(slot)"))
         req.httpMethod = "POST"
         req.timeoutInterval = 60
+        let transaction = UUID().uuidString
+        req.setValue(transaction, forHTTPHeaderField: "X-Pet-Transaction")
         let boundary = "aiclock-\(UUID().uuidString)"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         var body = Data()
@@ -209,11 +213,11 @@ final class DeviceClient {
         req.httpBody = body
         run(req) { error in
             guard error == nil else { completion(error); return }
-            uploadFramePackage(animation.frames, slot: slot, to: base, completion: completion)
+            uploadFramePackage(animation.frames, slot: slot, to: base, transaction: transaction, completion: completion)
         }
     }
 
-    static func uploadFramePackage(_ frames: Data, slot: String, to deviceURL: URL? = nil,
+    static func uploadFramePackage(_ frames: Data, slot: String, to deviceURL: URL? = nil, transaction: String? = nil,
                                    completion: @escaping (Error?) -> Void) {
         guard let base = deviceURL ?? baseURL else {
             completion(Self.noHostError)
@@ -223,6 +227,7 @@ final class DeviceClient {
         req.httpMethod = "POST"
         req.timeoutInterval = 30
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(transaction, forHTTPHeaderField: "X-Pet-Transaction")
         req.httpBody = frames
         run(req, completion: completion)
     }
