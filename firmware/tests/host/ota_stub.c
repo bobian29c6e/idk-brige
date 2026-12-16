@@ -39,6 +39,7 @@ int main(void)
     esp_partition_t standby={1638400};
     target=&standby;
     strcpy(id,"98a316e3f7e8");
+    uint32_t peer=1;
     char op[16];
     unsigned n;
     static uint8_t buf[CHUNK+72];
@@ -48,7 +49,8 @@ int main(void)
         const char *err=NULL;
         if(!strcmp(op,"tick")) { clock_ms+=atoi((char*)buf);expire_pair();check_timeout(); }
         else if(!strcmp(op,"invalid")) invalid=!invalid;
-        else err=command(op,buf,n,r);
+        else if(!strcmp(op,"move")) peer++;
+        else err=command(peer,op,buf,n,r);
         if(err)cJSON_AddStringToObject(r,"error",err);
         // Only this test harness has access to the display's code.
         cJSON_AddNumberToObject(r,"screen",view.pin);

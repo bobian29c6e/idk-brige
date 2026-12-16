@@ -69,6 +69,9 @@ async function test(){
     assert.equal(result.state,'failed');assert.equal(result.boots,0);
   }
   await begin();await send('upload',chunk(f,0));assert.equal((await send('cancel',bytes(''))).boots,0);
+  await begin();await send('upload',chunk(f,0));await ok('move');
+  const changed=await call('upload',await sign('upload',chunk(f,32768)));
+  assert(changed.error && changed.state==='failed' && !changed.boots);
   await begin();await ok('invalid');
   for(let at=0;at<image.length;at+=32768){
     if(at+32768>=image.length)assert((await call('upload',await sign('upload',chunk(f,at)))).error);

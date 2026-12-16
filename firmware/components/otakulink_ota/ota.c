@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_heap_caps.h"
+#include "lwip/sockets.h"
 #include "esp_task_wdt.h"
 #include "esp_system.h"
 #include "mbedtls/sha256.h"
@@ -362,6 +363,7 @@ static int64_t locked, valid_until;
 static unsigned failures;
 static uint8_t nonce[32];
 static client *owner;
+static uint32_t owner_ip;
 
 static void hex(cJSON *out, const char *field, const void *data, size_t n)
 {
@@ -511,7 +513,7 @@ static const char *pair(const uint8_t *data, size_t n, cJSON *out)
     return NULL;
 }
 
-static const char *command(const char *action, uint8_t *body, size_t n, cJSON *out)
+static const char *command(uint32_t peer, const char *action, uint8_t *body, size_t n, cJSON *out)
 {
     if (trial || restart)
         return "设备正在重启或自检";
@@ -528,6 +530,7 @@ static const char *command(const char *action, uint8_t *body, size_t n, cJSON *o
         if (!match)
             return "未授权";
         owner = match;
+        owner_ip = peer;
     } else {
         if (!owner || n < 32 || now() >= valid_until)
             return "授权已过期";
@@ -544,6 +547,10 @@ static const char *command(const char *action, uint8_t *body, size_t n, cJSON *o
         if (!ok || mbedtls_ct_memcmp(mac, body, 32))
             return "签名错误或请求重复";
         valid_until = 0;
+        if (owner_ip != peer) {
+            if (ota_busy()) stop("uploader IP changed");
+            return "电脑地址已改变，请重新开始";
+        }
         body += 32;
         n -= 32;
         if (!strcmp(action, "upload")) {
@@ -602,7 +609,20 @@ static void request(httpd_req_t *req)
     }
     check_timeout();
     cJSON *out = cJSON_CreateObject();
-    const char *err = body && at == n ? command(req->user_ctx, body, n, out) : "连接超时";
+    struct sockaddr_storage addr = {0};
+    socklen_t len = sizeof(addr);
+    uint32_t peer = 0;
+    if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&addr, &len) == 0) {
+        if (addr.ss_family == AF_INET) peer = ((struct sockaddr_in *)&addr)->sin_addr.s_addr;
+#if CONFIG_LWIP_IPV6
+        else if (addr.ss_family == AF_INET6) {
+            struct in6_addr *v6 = &((struct sockaddr_in6 *)&addr)->sin6_addr;
+            static const uint8_t mapped[12] = {[10]=255,[11]=255};
+            if (!memcmp(v6->s6_addr,mapped,sizeof(mapped))) memcpy(&peer, &v6->s6_addr[12], sizeof(peer));
+        }
+#endif
+    }
+    const char *err = peer && body && at == n ? command(peer, req->user_ctx, body, n, out) : "连接超时";
     free(body);
     if (err)
         cJSON_AddStringToObject(out, "error", err);

@@ -37,13 +37,13 @@ module.exports=async function({call,html,id,image,v,hex,sha}){
     const url='http://127.0.0.1:'+server.address().port+'/test/#'+id+',192.168.31.168';
     await page.goto(url);
     const output=page.locator('output');
-    const wait=text=>page.waitForFunction(t=>document.querySelector('output').textContent.includes(t),text);
+    const wait=async text=>{try{await page.waitForFunction(t=>document.querySelector('output').textContent.includes(t),text)}catch(e){console.error(await output.textContent());throw e}};
     const choose=buf=>page.locator('#file').setInputFiles({name:'ota.bin',mimeType:'application/octet-stream',buffer:Buffer.from(buf)});
     await wait('请选择');
     await choose(image.slice(0,512));await wait('无效');
     assert(await page.locator('#start').isDisabled());
     await choose(image);await wait('签名有效');
-    await page.click('#start');await page.click('#cancel');await wait('取消');
+    await page.click('#start');await page.click('#cancel');await wait('操作已取消');
     assert(!committed);
     await page.reload();await wait('请选择');
     await choose(image);await wait('签名有效');
