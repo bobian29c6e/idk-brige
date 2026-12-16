@@ -29,9 +29,10 @@ sealed class MiniHttpServer : IDisposable
         _postRoutes = postRoutes ?? new();
     }
 
+    public bool LocalOnly { get; init; }
     public void Start()
     {
-        _listener = new TcpListener(IPAddress.Any, _port);
+        _listener = new TcpListener(LocalOnly ? IPAddress.Loopback : IPAddress.Any, _port);
         _listener.Start();
         Task.Run(AcceptLoop);
     }
@@ -79,7 +80,7 @@ sealed class MiniHttpServer : IDisposable
             {
                 while (true)
                 {
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(LocalOnly ? 30 : 10));
                     int headerEnd = FindHeaderEnd(buf);
                     if (headerEnd > 16384) return;
                     // read until end of headers
@@ -98,6 +99,11 @@ sealed class MiniHttpServer : IDisposable
 
                     var header = Encoding.UTF8.GetString(buf.ToArray(), 0, headerEnd);
                     var headerLines = header.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                    if (LocalOnly)
+                    {
+                        var hosts = headerLines.Where(x => x.StartsWith("Host:", StringComparison.OrdinalIgnoreCase)).ToArray();
+                        if (hosts.Length != 1 || hosts[0][5..].Trim() != $"127.0.0.1:{Port}") return;
+                    }
                     var parts = (headerLines.Length > 0 ? headerLines[0] : "").Split(' ');
                     var method = parts.Length >= 1 ? parts[0].ToUpperInvariant() : "GET";
                     var path = parts.Length >= 2 ? parts[1] : "/";
@@ -188,7 +194,7 @@ sealed class MiniHttpServer : IDisposable
             if (ip.Length > 0 && clean is "/snapshot" or "/status") OnRequest?.Invoke(clean, ip);
             body = provider();
             statusLine = "200 OK";
-            contentType = "application/json";
+            contentType = LocalOnly ? "text/html; charset=utf-8" : "application/json";
         }
         else
         {
@@ -200,7 +206,7 @@ sealed class MiniHttpServer : IDisposable
         var header = $"HTTP/1.1 {statusLine}\r\n"
             + $"Content-Type: {contentType}\r\n"
             + $"Content-Length: {body.Length}\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
+            + (LocalOnly ? "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n" : "Access-Control-Allow-Origin: *\r\n")
             + $"Connection: {(reuse ? "keep-alive" : "close")}\r\n\r\n";
         var headerBytes = Encoding.UTF8.GetBytes(header);
         var response = new byte[headerBytes.Length + body.Length];

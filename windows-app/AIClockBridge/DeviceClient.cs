@@ -13,6 +13,7 @@ namespace AIClockBridge;
 class DeviceInfo
 {
     public string Ip = "";
+    public string Firmware = "", OtaId = "";
     public string Ssid = "";
     public string Bridge = "";
     public string BridgeError = "";
@@ -115,6 +116,9 @@ static class DeviceClient
             var info = new DeviceInfo
             {
                 Ip = Str(root, "ip"),
+                Firmware = Str(root, "firmware"),
+                OtaId = root.TryGetProperty("ota", out var ota) && ota.ValueKind == JsonValueKind.True
+                    ? Str(root, "device_id") : "",
                 Ssid = Str(root, "ssid"),
                 Bridge = Str(root, "bridge"),
                 BridgeError = root.TryGetProperty("wifi_connected", out var wifi) && wifi.ValueKind == JsonValueKind.False

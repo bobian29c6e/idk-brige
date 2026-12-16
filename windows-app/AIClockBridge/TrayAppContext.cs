@@ -18,6 +18,7 @@ sealed class TrayAppContext : ApplicationContext
 
     readonly ToolStripMenuItem _devices = new("已连接设备（0）");
     readonly System.Windows.Forms.Timer _deviceTimer = new() { Interval = 1000 };
+    UpgradeSession _upgrade;
     int _selectionVersion;
     readonly ToolStripMenuItem _codexUsageItem = new("Codex …") { Enabled = false };
     readonly ToolStripMenuItem _deviceInfoItem = new("设备：未设置") { Enabled = false };
@@ -43,6 +44,7 @@ sealed class TrayAppContext : ApplicationContext
         };
         Application.ApplicationExit += (_, _) =>
         {
+            _upgrade?.Dispose();
             _deviceTimer.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
@@ -120,7 +122,34 @@ sealed class TrayAppContext : ApplicationContext
             foreach (var old in items.Cast<ToolStripItem>().ToArray()) old.Dispose();
             foreach (var row in rows)
             {
-                var item = MakeItem(row.Ip, SelectListedDevice);
+                var ip = row.Ip;
+                var item = new ToolStripMenuItem(ip);
+                var select = MakeItem("设为当前控制设备", SelectListedDevice);
+                select.Tag = ip;
+                item.DropDownItems.Add(select);
+                var version = new ToolStripMenuItem("正在读取版本…") { Enabled = false };
+                item.DropDownItems.Add(version);
+                item.DropDownItems.Add(MakeItem("查看设备日志", (_, _) => OpenLogs(ip, "")));
+                item.DropDownItems.Add(MakeItem("下载设备日志", (_, _) => OpenLogs(ip, "#files")));
+                string id = "";
+                var update = MakeItem("固件升级…", (_, _) => OpenUpgrade(ip, id, false));
+                var manage = MakeItem("管理升级授权…", (_, _) => OpenUpgrade(ip, id, true));
+                item.DropDownItems.Add(update);
+                item.DropDownItems.Add(manage);
+                item.DropDownOpening += async (_, _) =>
+                {
+                    update.Enabled = manage.Enabled = false;
+                    try
+                    {
+                        var info = await DeviceClient.FetchInfo(new Uri($"http://{ip}/"));
+                        if (item.IsDisposed) return;
+                        id = info.OtaId;
+                        version.Text = "固件版本  " + info.Firmware;
+                        update.Enabled = manage.Enabled = UpgradeSession.Valid(id);
+                        update.Text = update.Enabled ? "固件升级…" : "需要首次有线升级";
+                    }
+                    catch { if (!item.IsDisposed) version.Text = "暂时无法读取版本"; }
+                };
                 item.Tag = row.Ip;
                 items.Add(item);
             }
@@ -133,6 +162,23 @@ sealed class TrayAppContext : ApplicationContext
             item.Text = $"{row.Ip} · {row.Status}" + (!row.Online && detail.Length > 0 ? " · " + detail : "") + (row.Selected ? " · 当前控制" : "");
             item.Checked = row.Selected;
         }
+    }
+
+    static void OpenLogs(string ip, string fragment)
+    {
+        if (System.Net.IPAddress.TryParse(ip, out _))
+            Process.Start(new ProcessStartInfo($"http://{ip}/logs{fragment}") { UseShellExecute = true });
+    }
+
+    void OpenUpgrade(string ip, string id, bool manage)
+    {
+        try
+        {
+            if (_upgrade?.Recent == true) throw new InvalidOperationException("已有升级任务，请等待完成或取消");
+            _upgrade?.Dispose();
+            _upgrade = new UpgradeSession(ip, id, manage);
+        }
+        catch (Exception e) { MessageBox.Show(e.Message, "固件升级"); }
     }
 
     async void SelectListedDevice(object sender, EventArgs args)

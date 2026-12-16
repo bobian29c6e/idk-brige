@@ -28,6 +28,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../../mac-app/Sources/AIClockBridge/Resources/OTA.html" LogicalName="OTA.html" />
     <EmbeddedResource Include="Assets\codex-logo.png" />
     <EmbeddedResource Include="Assets\happy-mac.png" />
   </ItemGroup>
