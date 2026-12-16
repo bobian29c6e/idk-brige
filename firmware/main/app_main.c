@@ -4,6 +4,7 @@
 #include "otakulink_network.h"
 #include "otakulink_sprite.h"
 #include "otakulink_state.h"
+#include "otakulink_logs.h"
 
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -12,6 +13,8 @@ static const char *TAG = "OTAKULINK_APP";
 
 void app_main(void)
 {
+    esp_err_t log_err = otakulink_logs_init();
+    if (log_err != ESP_OK) ESP_LOGW(TAG, "日志初始化失败: %s", esp_err_to_name(log_err));
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -29,6 +32,7 @@ void app_main(void)
     otakulink_display_show_boot("正在连接 Wi-Fi", "等待获取 IP");
 
     ESP_ERROR_CHECK(otakulink_network_start());
+    otakulink_logs_start_clock();
     ESP_ERROR_CHECK(otakulink_http_start());
     ESP_ERROR_CHECK(otakulink_bridge_start());
 }

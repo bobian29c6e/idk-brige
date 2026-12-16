@@ -5,6 +5,7 @@
 #include "otakulink_network.h"
 #include "otakulink_sprite.h"
 #include "otakulink_state.h"
+#include "otakulink_logs.h"
 
 #include "cJSON.h"
 #include "esp_check.h"
@@ -443,7 +444,7 @@ static esp_err_t root_handler(httpd_req_t *req)
         "button,input{font:inherit}button{padding:9px 14px;border:1px solid #aab5c2;border-radius:6px;background:#fff}"
         "input[type=range]{width:220px;vertical-align:middle}.danger{color:#b42318;border-color:#e3aaa5}"
         "code{background:#eef1f4;padding:2px 5px}</style><h1>OtakuLink</h1>"
-        "<p><a href=/api/info><code>/api/info</code></a></p><h2>显示模式</h2>"
+        "<p><a href=/api/info><code>/api/info</code></a> · <a href=/logs>查看设备日志</a></p><h2>显示模式</h2>"
         "<form method=post action=/api/display><input type=hidden name=mode value=codex><button>Codex</button></form>"
         "<form method=post action=/api/display><input type=hidden name=mode value=net><button>网速</button></form>"
         "<form method=post action=/api/display><input type=hidden name=mode value=music><button>音乐</button></form>"
@@ -506,6 +507,7 @@ esp_err_t otakulink_http_start(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &codex_frames));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &codex_download));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &codex_reset));
+    ESP_ERROR_CHECK(otakulink_logs_register_http(s_server));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &captive_redirect));
     ESP_LOGI(TAG, "HTTP 服务已启动，端口=80");
     return ESP_OK;
