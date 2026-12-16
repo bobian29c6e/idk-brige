@@ -2,6 +2,70 @@ import XCTest
 @testable import AIClockBridge
 
 final class StatusServiceTests: XCTestCase {
+    func testExitedCodexClearsOldWorkingAndAttentionHooks() {
+        let service = StatusService(baseStatusLoader: { (ClaudeStatus(), CodexStatus(status: "idle")) },
+                                    codexProcessStart: { nil })
+        service.recordEvent(agent: "codex", event: "PreToolUse")
+        service.recordEvent(agent: "codex", event: "PermissionRequest")
+        let deadline = Date().addingTimeInterval(1)
+        var snapshot = service.snapshot()
+        while snapshot.codex.status != "offline", Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+            snapshot = service.snapshot()
+        }
+        XCTAssertEqual(snapshot.codex.status, "offline")
+        XCTAssertFalse(snapshot.codex.needsInput)
+    }
+
+    func testQuietWorkingSessionSurvivesOtherSessionCompletionAndProcessExitClearsIt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date().timeIntervalSince1970
+        var processStart: TimeInterval? = now - 3600
+        let service = StatusService(codexDirectory: root.path, codexProcessStart: { processStart })
+        let a = root.appendingPathComponent("a.jsonl")
+        let b = root.appendingPathComponent("b.jsonl")
+        func write(_ url: URL, _ event: String, age: TimeInterval) throws {
+            try Data("{\"payload\":{\"type\":\"\(event)\"}}\n".utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: now - age)], ofItemAtPath: url.path)
+        }
+        try write(a, "task_started", age: 120)
+        try write(b, "task_complete", age: 0)
+        XCTAssertEqual(service.readLatestCodexLifecycleStatus(), "working")
+        // Repeated polls must retain the quiet task without rereading unchanged files.
+        XCTAssertEqual(service.readLatestCodexLifecycleStatus(), "working")
+        try write(a, "turn_aborted", age: 0)
+        XCTAssertEqual(service.readLatestCodexLifecycleStatus(), "idle")
+        try write(a, "task_started", age: 120)
+        processStart = now - 30 // New Codex run must not inherit an unfinished old task.
+        XCTAssertEqual(service.readLatestCodexLifecycleStatus(), "idle")
+        processStart = nil
+        XCTAssertEqual(service.readLatestCodexLifecycleStatus(), "offline")
+    }
+
+    func testCompletionOutsideBoundedTailIsFoundAfterLargeAppend() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let processStart = Date().addingTimeInterval(-3600).timeIntervalSince1970
+        let service = StatusService(codexDirectory: root.path, codexProcessStart: { processStart })
+        let file = root.appendingPathComponent("long.jsonl")
+        let start = "{\"payload\":{\"type\":\"task_started\"}}\n"
+        try Data(start.utf8).write(to: file)
+        XCTAssertEqual(service.readLatestCodexLifecycleStatus(), "working")
+        let completed = "{\"payload\":{\"type\":\"task_complete\"}}\n"
+        let output = String(repeating: "{\"type\":\"tool_output\"}\n", count: 20_000)
+        try Data((start + completed + output).utf8).write(to: file)
+        XCTAssertEqual(service.readLatestCodexLifecycleStatus(), "idle")
+    }
+
+    func testStatusPayloadContainsOnlyCodexAndTimestamp() throws {
+        let snapshot = Snapshot(claude: ClaudeStatus(), codex: CodexStatus(), ts: 1)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.jsonData()) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), Set(["codex", "ts"]))
+    }
+
     func testCodexLifecycleProbeUpdatesWorkingToIdleWithinOneSecond() {
         let stateLock = NSLock()
         var lifecycle = "working"
@@ -101,6 +165,24 @@ final class StatusServiceTests: XCTestCase {
         XCTAssertEqual(StatusService.codexTokenDelta(lines: lines, since: start), 260)
     }
 
+    func testCodexDailyTokensIgnoreInheritedTotalAndRepeatedSnapshots() {
+        func tokenLine(_ timestamp: String, _ total: Int, _ last: Int) -> Substring {
+            Substring("""
+            {"timestamp":"\(timestamp)","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":\(total)},"last_token_usage":{"total_tokens":\(last)}}}}
+            """)
+        }
+        let lines = [
+            tokenLine("2026-10-08T15:59:00.000Z", 850_000_000, 100_000),
+            tokenLine("2026-10-08T16:01:00.000Z", 850_200_000, 200_000),
+            tokenLine("2026-10-08T16:01:01.000Z", 850_200_000, 200_000),
+            tokenLine("2026-10-08T16:02:00.000Z", 850_450_000, 250_000),
+        ]
+        let start = ISO8601DateFormatter().date(from: "2026-10-08T16:00:00Z")!.timeIntervalSince1970
+
+        XCTAssertEqual(StatusService.codexTokenDelta(lines: lines, since: start), 450_000)
+        XCTAssertEqual(StatusService.codexTokenDelta(lines: Array(lines.dropFirst()), since: start), 450_000)
+    }
+
     func testSnapshotJsonPublishesCodexQuotasWithoutClaude() throws {
         let snapshot = Snapshot(
             claude: ClaudeStatus(status: "working", tokensToday: 10, fiveHourPct: 91, fiveHourResetMin: 12,
@@ -124,7 +206,7 @@ final class StatusServiceTests: XCTestCase {
             refreshStarted.fulfill()
             _ = releaseRefresh.wait(timeout: .now() + 2)
             return (ClaudeStatus(status: "idle"), CodexStatus(status: "working"))
-        })
+        }, codexLifecycleLoader: { nil })
         let started = Date()
 
         let initial = service.snapshot()

@@ -25,8 +25,8 @@ public static class StatusParsing
             {
                 using var document = JsonDocument.Parse(line);
                 var root = document.RootElement;
-                if (!root.TryGetProperty("payload", out var payload)
-                    || !payload.TryGetProperty("type", out var typeElement)
+                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("payload", out var payload)
+                    || payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("type", out var typeElement)
                     || typeElement.ValueKind != JsonValueKind.String) continue;
                 status = typeElement.GetString() switch
                 {
@@ -60,10 +60,18 @@ public static class StatusParsing
         return lifecycleStatus;
     }
 
-    public static int CodexTokenDelta(IEnumerable<string> lines, double dayStartEpoch)
+    static bool ReadTokens(JsonElement info, string key, out long count)
     {
-        var baseline = 0;
-        var latest = 0;
+        count = 0;
+        return info.TryGetProperty(key, out var usage) && usage.ValueKind == JsonValueKind.Object
+            && usage.TryGetProperty("total_tokens", out var field) && field.ValueKind == JsonValueKind.Number
+            && field.TryGetInt64(out count);
+    }
+
+    public static long CodexTokenDelta(IEnumerable<string> lines, double dayStartEpoch)
+    {
+        long? previous = null;
+        long tokensToday = 0;
         foreach (var line in lines)
         {
             if (!line.Contains("\"token_count\"")) continue;
@@ -71,27 +79,30 @@ public static class StatusParsing
             {
                 using var document = JsonDocument.Parse(line);
                 var root = document.RootElement;
-                if (!root.TryGetProperty("timestamp", out var timestampElement)
+                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("timestamp", out var timestampElement)
                     || timestampElement.ValueKind != JsonValueKind.String
                     || !DateTimeOffset.TryParse(timestampElement.GetString(), out var timestamp)
                     || !root.TryGetProperty("payload", out var payload)
-                    || !payload.TryGetProperty("type", out var type)
-                    || type.GetString() != "token_count"
-                    || !payload.TryGetProperty("info", out var info)
-                    || !info.TryGetProperty("total_token_usage", out var usage)
-                    || !usage.TryGetProperty("total_tokens", out var totalElement)
-                    || !totalElement.TryGetInt32(out var total)) continue;
+                    || payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("type", out var type)
+                    || type.ValueKind != JsonValueKind.String || type.GetString() != "token_count"
+                    || payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("info", out var info)
+                    || info.ValueKind != JsonValueKind.Object
+                    || !ReadTokens(info, "total_token_usage", out var total) || total < 0) continue;
 
-                if (timestamp.ToUnixTimeMilliseconds() / 1000.0 < dayStartEpoch)
-                    baseline = Math.Max(baseline, total);
-                else
-                    latest = Math.Max(latest, total);
+                if (timestamp.ToUnixTimeMilliseconds() / 1000.0 >= dayStartEpoch && total != previous)
+                {
+                    if (ReadTokens(info, "last_token_usage", out var last))
+                        tokensToday += Math.Max(0, last);
+                    else if (previous is long baseline)
+                        tokensToday += total >= baseline ? total - baseline : total;
+                }
+                previous = total;
             }
             catch (JsonException)
             {
                 // Ignore incomplete session records.
             }
         }
-        return Math.Max(0, latest - baseline);
+        return tokensToday;
     }
 }

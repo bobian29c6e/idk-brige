@@ -32,7 +32,7 @@ static class Program
             return;
         }
 
-        var service = new StatusService();
+        using var service = new StatusService();
         var usage = new UsageFetcher();
         service.Usage = usage;
         byte[] StatusPayload() => service.Snapshot().ToJson();

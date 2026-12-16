@@ -93,4 +93,34 @@ public class StatusParsingTests
 
         Assert.Equal(260, StatusParsing.CodexTokenDelta(lines, start));
     }
+
+    [Fact]
+    public void DailyTokensCountsResetCounterInResumedDesktopSession()
+    {
+        var lines = new[]
+        {
+            Tokens("2026-09-07T01:58:01Z", 353_364),
+            Tokens("2026-09-18T03:04:31Z", 53_183),
+            Tokens("2026-09-18T03:05:56Z", 120_365),
+        };
+        var start = DateTimeOffset.Parse("2026-09-18T00:00:00+08:00").ToUnixTimeSeconds();
+        Assert.Equal(120_365, StatusParsing.CodexTokenDelta(lines, start));
+    }
+
+    [Fact]
+    public void DailyTokensSumsSegmentsWithoutCountingRepeatedSnapshots()
+    {
+        var lines = new[]
+        {
+            Tokens("2026-09-17T08:00:00Z", 1_000),
+            Tokens("2026-09-17T09:00:00Z", 100),
+            Tokens("2026-09-18T01:00:00Z", 150),
+            Tokens("2026-09-18T01:00:01Z", 150),
+            Tokens("2026-09-18T02:00:00Z", 20),
+            Tokens("2026-09-18T02:00:01Z", 20),
+            Tokens("2026-09-18T03:00:00Z", 40),
+        };
+        var start = DateTimeOffset.Parse("2026-09-18T00:00:00+08:00").ToUnixTimeSeconds();
+        Assert.Equal(90, StatusParsing.CodexTokenDelta(lines, start));
+    }
 }

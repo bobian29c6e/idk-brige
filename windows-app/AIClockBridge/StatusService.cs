@@ -25,7 +25,7 @@ class ClaudeStatus
 class CodexStatus
 {
     public string Status = "offline";
-    public int TokensToday;
+    public long TokensToday;
     public double? PrimaryPct;
     public int? PrimaryWindowMin;
     public int? PrimaryResetMin;
@@ -108,16 +108,17 @@ static class CloneHelper
 
 /// Reads the logs and derives status, with a small time cache so back-to-back
 /// HTTP polls and the mirror timer don't each re-scan the whole tree.
-sealed class StatusService
+sealed class StatusService : IDisposable
 {
-    readonly string _claudeDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude", "projects");
     readonly string _codexDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "sessions");
     readonly Func<(ClaudeStatus Claude, CodexStatus Codex)> _baseStatusLoader;
     readonly Func<string> _codexLifecycleLoader;
     readonly LatestFileTracker _codexLifecycleFiles;
-    readonly Dictionary<string, (long Length, DateTime Write, double Day, int Tokens)> _codexTokenCache = new();
+    readonly Dictionary<string, (long Length, DateTime Write, double Day, long Tokens)> _codexTokenCache = new();
+    readonly Dictionary<string, (long Length, DateTime Write, string Status)> _lifecycleCache = new();
+    readonly object _lifecycleReadLock = new();
+    readonly Func<DateTime?> _codexProcessStart;
 
     /// Real OAuth quota (5h/weekly windows) merged into snapshots when set;
     /// log-derived values remain the fallback for offline use.
@@ -232,10 +233,13 @@ sealed class StatusService
 
     public StatusService(
         Func<(ClaudeStatus Claude, CodexStatus Codex)> baseStatusLoader = null,
-        Func<string> codexLifecycleLoader = null)
+        Func<string> codexLifecycleLoader = null,
+        string codexDirectory = null, Func<DateTime?> codexProcessStart = null)
     {
         _baseStatusLoader = baseStatusLoader;
         _codexLifecycleLoader = codexLifecycleLoader;
+        _codexProcessStart = codexProcessStart ?? EarliestCodexProcessStart;
+        if (codexDirectory != null) _codexDir = codexDirectory;
         _codexLifecycleFiles = new LatestFileTracker(_codexDir, "*.jsonl");
     }
 
@@ -290,7 +294,7 @@ sealed class StatusService
         return snap;
     }
 
-    void RefreshBaseStatus()
+    internal void RefreshBaseStatus()
     {
         try
         {
@@ -308,7 +312,7 @@ sealed class StatusService
         }
     }
 
-    void RefreshCodexLifecycleStatus()
+    internal void RefreshCodexLifecycleStatus()
     {
         try
         {
@@ -318,6 +322,11 @@ sealed class StatusService
             lock (_lock)
             {
                 _liveCodexStatus = status;
+                if (status == "offline")
+                {
+                    _codexEvent = null;
+                    _codexNeedsInputAt = null;
+                }
                 _codexLifecycleCheckedAt = Now();
             }
         }
@@ -363,14 +372,6 @@ sealed class StatusService
         }
     }
 
-    static int IntVal(JsonElement obj, string key)
-    {
-        if (obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var v)
-            && v.ValueKind == JsonValueKind.Number)
-            return (int)v.GetDouble();
-        return 0;
-    }
-
     static double? DoubleVal(JsonElement obj, string key)
     {
         if (obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var v)
@@ -393,83 +394,81 @@ sealed class StatusService
         return obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out value);
     }
 
-    // MARK: - Claude
-
-    ClaudeStatus ReadClaude()
-    {
-        var todayStart = TodayStartEpoch();
-        var now = Now();
-        var tokensToday = 0;
-        double lastMtime = 0;
-        double? firstActiveInWindow = null;
-
-        if (Directory.Exists(_claudeDir))
-        {
-            IEnumerable<string> files;
-            try
-            {
-                files = Directory.EnumerateFiles(_claudeDir, "*.jsonl", SearchOption.AllDirectories);
-            }
-            catch
-            {
-                files = Array.Empty<string>();
-            }
-            foreach (var file in files)
-            {
-                double mtime;
-                try
-                {
-                    mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero)
-                        .ToUnixTimeMilliseconds() / 1000.0;
-                }
-                catch
-                {
-                    continue;
-                }
-                if (mtime > lastMtime) lastMtime = mtime;
-                if (mtime < todayStart) continue; // no activity today, skip parsing
-                var lines = ReadLines(file);
-                if (lines == null) continue;
-                foreach (var line in lines)
-                {
-                    if (!line.Contains("\"usage\":{")) continue;
-                    JsonDocument doc;
-                    try { doc = JsonDocument.Parse(line); } catch { continue; }
-                    using (doc)
-                    {
-                        var root = doc.RootElement;
-                        if (!TryProp(root, "message", out var message)
-                            || !TryProp(message, "usage", out var usage)) continue;
-                        var entryEpoch = ParseIso(StringVal(root, "timestamp"));
-                        if (entryEpoch.HasValue && entryEpoch.Value < todayStart) continue;
-                        tokensToday += IntVal(usage, "input_tokens") + IntVal(usage, "output_tokens")
-                            + IntVal(usage, "cache_creation_input_tokens")
-                            + IntVal(usage, "cache_read_input_tokens");
-                        if (entryEpoch.HasValue && now - entryEpoch.Value < 5 * 3600)
-                        {
-                            if (!firstActiveInWindow.HasValue || entryEpoch.Value < firstActiveInWindow.Value)
-                                firstActiveInWindow = entryEpoch.Value;
-                        }
-                    }
-                }
-            }
-        }
-
-        var s = new ClaudeStatus { TokensToday = tokensToday };
-        if (firstActiveInWindow.HasValue) s.SessionMin = (int)((now - firstActiveInWindow.Value) / 60);
-        s.Status = StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9);
-        return s;
-    }
-
     // MARK: - Codex
 
-    string ReadLatestCodexLifecycleStatus()
+    // null: no Codex process; MinValue: process inspection was inconclusive.
+    static DateTime? EarliestCodexProcessStart()
     {
-        var statuses = _codexLifecycleFiles.RecentPaths(
-            TimeSpan.FromSeconds(CodexLifecycleFreshSeconds))
-            .Select(path => StatusParsing.RecentCodexSessionStatus(ReadTailLines(path, 256 * 1024)));
-        return StatusParsing.AggregateCodexLifecycleStatuses(statuses);
+        try
+        {
+            using var current = System.Diagnostics.Process.GetCurrentProcess();
+            var sessionId = current.SessionId;
+            DateTime? earliest = null;
+            var unknown = false;
+            foreach (var process in System.Diagnostics.Process.GetProcessesByName("codex"))
+            {
+                using (process)
+                {
+                    try
+                    {
+                        if (process.SessionId != sessionId) continue;
+                        var started = process.StartTime.ToUniversalTime();
+                        if (!earliest.HasValue || started < earliest) earliest = started;
+                    }
+                    catch { unknown = true; }
+                }
+            }
+            return unknown ? DateTime.MinValue : earliest;
+        }
+        catch { return DateTime.MinValue; }
     }
+
+    internal string ReadLatestCodexLifecycleStatus()
+    {
+        lock (_lifecycleReadLock)
+        {
+            var processStart = _codexProcessStart();
+            if (!processStart.HasValue)
+            {
+                _lifecycleCache.Clear();
+                return "offline";
+            }
+            var statuses = new List<string>();
+            var paths = _codexLifecycleFiles.PathsSince(processStart.Value);
+            foreach (var path in paths)
+            {
+                try
+                {
+                    var info = new FileInfo(path);
+                    var known = _lifecycleCache.TryGetValue(path, out var cached);
+                    if (!known || cached.Length != info.Length || cached.Write != info.LastWriteTimeUtc)
+                    {
+                        var tail = ReadTailLines(path, 256 * 1024);
+                        var status = StatusParsing.CodexLifecycleStatus(tail);
+                        if (status == null)
+                        {
+                            // All appended bytes fit in this tail: preserve the previous
+                            // explicit state. First reads / large appends need a full lookup.
+                            status = known && info.Length > cached.Length && info.Length - cached.Length < 256 * 1024
+                                ? cached.Status
+                                : StatusParsing.CodexLifecycleStatus(ReadLines(path) ?? Array.Empty<string>());
+                        }
+                        cached = (info.Length, info.LastWriteTimeUtc, status);
+                        _lifecycleCache[path] = cached;
+                    }
+                    statuses.Add(cached.Status ?? (DateTime.UtcNow - _codexLifecycleFiles.LastObservedAt(path)
+                        <= TimeSpan.FromSeconds(CodexLifecycleFreshSeconds) ? "working" : "idle"));
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            // ponytail: logs have no reliable owner PID. A missing end marker in
+            // this process lifetime remains working; silence alone cannot prove exit.
+            return StatusParsing.AggregateCodexLifecycleStatuses(statuses) ?? "idle";
+        }
+    }
+
+    public void Dispose() => _codexLifecycleFiles.Dispose();
 
     static string[] ReadTailLines(string path, int maxBytes)
     {
@@ -495,7 +494,7 @@ sealed class StatusService
         var todayStart = TodayStartEpoch();
         double lastMtime = 0;
         var activeFiles = new List<(string Path, double Mtime)>();
-        var tokensToday = 0;
+        long tokensToday = 0;
 
         // Windows may keep mtime unchanged while Codex holds the log open.
         // Count by record timestamps; cache unchanged files to avoid full rereads.
@@ -535,16 +534,11 @@ sealed class StatusService
         JsonElement? latestRateLimits = null;
         JsonDocument latestRateLimitsDoc = null;
         double latestRateLimitsTs = 0;
-        var lifecycleStatuses = new List<string>();
 
         foreach (var (file, mtime) in activeFiles)
         {
             var lines = ReadLines(file);
             if (lines == null) continue;
-            if (now - mtime <= CodexLifecycleFreshSeconds)
-            {
-                lifecycleStatuses.Add(StatusParsing.RecentCodexSessionStatus(lines));
-            }
             foreach (var line in lines)
             {
                 if (!line.Contains("\"token_count\"")) continue;
@@ -574,10 +568,9 @@ sealed class StatusService
         }
 
         var s = new CodexStatus { TokensToday = tokensToday };
-        var aggregateLifecycle = StatusParsing.AggregateCodexLifecycleStatuses(lifecycleStatuses);
-        s.Status = aggregateLifecycle != null
-            ? aggregateLifecycle
-            : StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9);
+        // Base scan supplies tokens, quota and only a provisional mtime fallback.
+        // Snapshot overlays the single authoritative lifecycle reader above.
+        s.Status = StatusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9);
         if (latestRateLimits.HasValue)
         {
             // Local logs may supplement the weekly quota. A 5h quota is shown

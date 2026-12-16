@@ -1,9 +1,6 @@
 import Foundation
 
-// Port of the old bridge.py log-reading logic. No account APIs / keys are
-// touched - everything comes from the JSONL session logs Claude Code and Codex
-// CLI already write to disk:
-//   ~/.claude/projects/**/*.jsonl   (Claude Code transcripts)
+// Reads local Codex JSONL session logs without accessing account credentials:
 //   ~/.codex/sessions/**/*.jsonl    (Codex CLI rollouts, incl. rate_limits)
 
 struct ClaudeStatus {
@@ -42,8 +39,9 @@ final class StatusService {
     typealias BaseStatusLoader = () -> (ClaudeStatus, CodexStatus)
     typealias CodexLifecycleLoader = () -> String?
 
-    private let claudeDir = ("~/.claude/projects" as NSString).expandingTildeInPath
-    private let codexDir = ("~/.codex/sessions" as NSString).expandingTildeInPath
+    private let codexDir: String
+    private let codexProcessStart: () -> TimeInterval?
+    private var lifecycleFiles: [URL: (mtime: Date, size: Int, status: String?)] = [:]
     private let baseStatusLoader: BaseStatusLoader?
     private let codexLifecycleLoader: CodexLifecycleLoader?
 
@@ -176,7 +174,11 @@ final class StatusService {
     }()
 
     init(baseStatusLoader: BaseStatusLoader? = nil,
-         codexLifecycleLoader: CodexLifecycleLoader? = nil) {
+         codexLifecycleLoader: CodexLifecycleLoader? = nil,
+         codexDirectory: String = ("~/.codex/sessions" as NSString).expandingTildeInPath,
+         codexProcessStart: @escaping () -> TimeInterval? = StatusService.runningCodexStart) {
+        self.codexDir = codexDirectory
+        self.codexProcessStart = codexProcessStart
         self.baseStatusLoader = baseStatusLoader
         self.codexLifecycleLoader = codexLifecycleLoader
     }
@@ -245,11 +247,15 @@ final class StatusService {
     }
 
     private func refreshCodexLifecycleStatus() {
-        let status = codexLifecycleLoader?() ?? readLatestCodexLifecycleStatus()
+        let status: String?
+        if let loader = codexLifecycleLoader { status = loader() }
+        else { status = readLatestCodexLifecycleStatus() }
         let now = Date().timeIntervalSince1970
         lock.lock()
-        if let status {
-            liveCodexStatus = status
+        liveCodexStatus = status
+        if status == "offline" {
+            codexEvent = nil
+            codexNeedsInputAt = nil
         }
         codexLifecycleCheckedAt = now
         codexLifecycleRefreshInFlight = false
@@ -279,51 +285,6 @@ final class StatusService {
     private func readLines(_ url: URL) -> [Substring]? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: true)
-    }
-
-    private func intVal(_ any: Any?) -> Int {
-        (any as? NSNumber)?.intValue ?? 0
-    }
-
-    // MARK: - Claude
-
-    private func readClaude() -> ClaudeStatus {
-        let todayStart = todayStartEpoch()
-        let now = Date().timeIntervalSince1970
-        var tokensToday = 0
-        var lastMtime: TimeInterval = 0
-        var firstActiveInWindow: Double? = nil
-
-        let fm = FileManager.default
-        let root = URL(fileURLWithPath: claudeDir)
-        if let en = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for case let url as URL in en where url.pathExtension == "jsonl" {
-                guard let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate?.timeIntervalSince1970 else { continue }
-                if mtime > lastMtime { lastMtime = mtime }
-                if mtime < todayStart { continue } // no activity today, skip parsing
-                guard let lines = readLines(url) else { continue }
-                for line in lines {
-                    if !line.contains("\"usage\":{") { continue }
-                    guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                          let message = obj["message"] as? [String: Any],
-                          let usage = message["usage"] as? [String: Any] else { continue }
-                    let entryEpoch = parseISO(obj["timestamp"] as? String)
-                    if let e = entryEpoch, e < todayStart { continue }
-                    tokensToday += intVal(usage["input_tokens"]) + intVal(usage["output_tokens"])
-                        + intVal(usage["cache_creation_input_tokens"]) + intVal(usage["cache_read_input_tokens"])
-                    if let e = entryEpoch, now - e < 5 * 3600 {
-                        if firstActiveInWindow == nil || e < firstActiveInWindow! { firstActiveInWindow = e }
-                    }
-                }
-            }
-        }
-
-        var s = ClaudeStatus()
-        s.tokensToday = tokensToday
-        if let first = firstActiveInWindow { s.sessionMin = Int((now - first) / 60) }
-        s.status = statusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9)
-        return s
     }
 
     // MARK: - Codex
@@ -359,23 +320,64 @@ final class StatusService {
         return statuses.contains(where: { $0 == "idle" }) ? "idle" : nil
     }
 
-    private func readLatestCodexLifecycleStatus() -> String? {
+    /// A process boundary excludes unfinished logs left by a previous Codex run.
+    static func runningCodexStart() -> TimeInterval? {
+        let capacity = Int(proc_listallpids(nil, 0)) + 64
+        guard capacity > 64 else { return nil }
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard count > 0 else { return nil }
+        var earliest: TimeInterval?
+        for pid in pids.prefix(min(Int(count), capacity)) where pid > 0 {
+            var name = [CChar](repeating: 0, count: 256)
+            guard proc_name(pid, &name, UInt32(name.count)) > 0,
+                  String(cString: name).lowercased() == "codex" else { continue }
+            var info = proc_bsdinfo()
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout.size(ofValue: info))) > 0,
+                  info.pbi_uid == getuid() else { continue }
+            let start = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
+            earliest = min(earliest ?? start, start)
+        }
+        return earliest
+    }
+
+    func readLatestCodexLifecycleStatus() -> String? {
+        guard let processStart = codexProcessStart() else {
+            lifecycleFiles.removeAll()
+            return "offline"
+        }
         let fm = FileManager.default
         let root = URL(fileURLWithPath: codexDir)
         let cutoff = Date().addingTimeInterval(-45)
         var statuses: [String?] = []
-        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
+        var seen = Set<URL>()
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
         if let en = fm.enumerator(at: root, includingPropertiesForKeys: keys) {
             for case let url as URL in en where url.pathExtension == "jsonl" {
                 guard let values = try? url.resourceValues(forKeys: Set(keys)),
                       values.isRegularFile == true,
                       let mtime = values.contentModificationDate,
-                      mtime >= cutoff,
-                      let lines = Self.tailLines(url, maxBytes: 256 * 1024) else { continue }
-                statuses.append(Self.recentCodexSessionStatus(lines: lines))
+                      mtime.timeIntervalSince1970 >= processStart else { continue }
+                seen.insert(url)
+                let previous = lifecycleFiles[url]
+                if previous?.mtime != mtime || previous?.size != values.fileSize {
+                    guard let lines = Self.tailLines(url, maxBytes: 256 * 1024) else { continue }
+                    let size = values.fileSize ?? 0
+                    // Preserve state only if every appended byte fits in the tail.
+                    // A replacement or large append may hide a completion before it.
+                    let canReuse = previous.map { size > $0.size && size - $0.size < 256 * 1024 } ?? false
+                    let status = Self.codexLifecycleStatus(lines: lines)
+                        ?? (canReuse ? previous?.status : readLines(url).flatMap { Self.codexLifecycleStatus(lines: $0) })
+                    lifecycleFiles[url] = (mtime, values.fileSize ?? 0, status)
+                }
+                if let status = lifecycleFiles[url]?.status { statuses.append(status) }
+                else if mtime >= cutoff { statuses.append("working") }
             }
         }
-        return Self.aggregateCodexLifecycleStatuses(statuses)
+        lifecycleFiles = lifecycleFiles.filter { seen.contains($0.key) }
+        // ponytail: logs have no owner PID. A missing end marker during this
+        // process lifetime remains working; silence alone cannot prove completion.
+        return Self.aggregateCodexLifecycleStatuses(statuses) ?? "idle"
     }
 
     private static func tailLines(_ url: URL, maxBytes: UInt64) -> [Substring]? {
@@ -404,8 +406,8 @@ final class StatusService {
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
-        var baseline = 0
-        var latest = 0
+        var previousTotal: Int?
+        var tokensToday = 0
         for line in lines where line.contains("\"token_count\"") {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let payload = obj["payload"] as? [String: Any],
@@ -415,13 +417,16 @@ final class StatusService {
                   let total = (usage["total_tokens"] as? NSNumber)?.intValue,
                   let timestamp = obj["timestamp"] as? String,
                   let date = fractional.date(from: timestamp) ?? plain.date(from: timestamp) else { continue }
-            if date.timeIntervalSince1970 < dayStart {
-                baseline = max(baseline, total)
-            } else {
-                latest = max(latest, total)
+            if date.timeIntervalSince1970 >= dayStart, total != previousTotal {
+                if let last = (info["last_token_usage"] as? [String: Any])?["total_tokens"] as? NSNumber {
+                    tokensToday += max(0, last.intValue)
+                } else if let previousTotal {
+                    tokensToday += total >= previousTotal ? total - previousTotal : total
+                }
             }
+            previousTotal = total
         }
-        return max(0, latest - baseline)
+        return tokensToday
     }
 
     private func readCodex() -> CodexStatus {
@@ -447,13 +452,8 @@ final class StatusService {
         var tokensToday = 0
         var latestRateLimits: [String: Any]? = nil
         var latestRateLimitsTs: Double = 0
-        var lifecycleStatuses: [String?] = []
-
-        for (url, mtime) in activeFiles {
+        for (url, _) in activeFiles {
             guard let lines = readLines(url) else { continue }
-            if now - mtime <= 45 {
-                lifecycleStatuses.append(Self.recentCodexSessionStatus(lines: lines))
-            }
             tokensToday += Self.codexTokenDelta(lines: lines, since: todayStart)
             for line in lines where line.contains("\"token_count\"") {
                 guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
@@ -468,11 +468,8 @@ final class StatusService {
 
         var s = CodexStatus()
         s.tokensToday = tokensToday
-        if let lifecycleStatus = Self.aggregateCodexLifecycleStatuses(lifecycleStatuses) {
-            s.status = lifecycleStatus
-        } else {
-            s.status = statusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9)
-        }
+        // Live lifecycle aggregation is applied once in snapshot(), independently of token scans.
+        s.status = statusFromDelta(lastMtime > 0 ? now - lastMtime : 1e9)
         if let rl = latestRateLimits {
             // Local logs may supplement the weekly quota. A 5h quota is shown
             // only when the official usage endpoint explicitly reports it.
