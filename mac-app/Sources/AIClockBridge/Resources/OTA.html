@@ -89,7 +89,8 @@ async function verify(image,device){
   const key=await crypto.subtle.importKey('spki',Uint8Array.from(atob(spki),c=>c.charCodeAt(0)),{name:'RSA-PSS',hash:'SHA-256'},true,['verify']);
   const jwk=await crypto.subtle.exportKey('jwk',key);
   const modulus=btoa(String.fromCharCode(...sig.slice(36,420).reverse())).replaceAll('+','-').replaceAll('/','_');
-  if(sig[0]!==231 || sig[1]!==2 || modulus!==jwk.n || new DataView(sig.buffer).getUint32(420,true)!==65537 ||
+  if(sig[0]!==231 || sig[1]!==2 || sig.subarray(1200,1216).some(b=>b!==0) ||
+     sig.subarray(1216).some(b=>b!==255) || modulus!==jwk.n || new DataView(sig.buffer).getUint32(420,true)!==65537 ||
      crc(sig.subarray(0,1196))!==new DataView(sig.buffer).getUint32(1196,true) ||
      hex(await sha(data))!==hex(sig.slice(4,36)) ||
      !await crypto.subtle.verify({name:'RSA-PSS',saltLength:32},key,sig.slice(812,1196).reverse(),data))
@@ -154,8 +155,10 @@ async function pair(){
   const code=prompt('输入 ESP 屏幕上的六位配对码，120 秒内有效');
   if(!/^\d{6}$/.test(code||''))throw Error('已取消，配对码将在 120 秒内失效');
   const s=await srp(id,code,raw(p.salt),raw(p.B));
+  // Check local persistence before consuming one of the four slots.
+  await call('key',s.key);
   if((await call('pair',s.body)).proof!==s.proof)throw Error('设备身份验证失败');
-  await call('key',s.key);await refresh();
+  await refresh();
   if(!key)throw Error('本机密钥未保存');
   show('这台电脑已授权');
 }

@@ -620,19 +620,23 @@ static void render_agent(lv_obj_t *status_label, lv_obj_t *primary_quota_bar,
     }
 }
 
-static bool render_upgrade(void)
+static bool render_upgrade(int brightness)
 {
     static ota_phase previous = IDLE;
     static lv_obj_t *detail, *bar;
     static int last_value;
+    static unsigned shown_pin;
     ota_view v = ota_screen();
     bool pairing = v.phase == PAIRING;
     if (!pairing && v.phase != RECEIVING && v.phase != VERIFYING && v.phase != REBOOTING) {
+        if (previous != IDLE) otakulink_display_set_brightness(brightness);
         previous = IDLE;
         return false;
     }
     int value = pairing ? (int)((v.expires - esp_timer_get_time()/1000 + 999)/1000) : v.percent;
-    if (previous != v.phase) {
+    if (previous != v.phase || (pairing && shown_pin != v.pin)) {
+        shown_pin = v.pin;
+        if (brightness < 30) otakulink_display_set_brightness(30);
         previous = v.phase;
         last_value = -1;
         reset_scene();
@@ -717,7 +721,7 @@ static void scene_task(void *argument)
         otakulink_state_get(&state);
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (xSemaphoreTakeRecursive(s_lvgl_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (!render_upgrade()) render_page(&state, now_ms, now_ms / 250u);
+            if (!render_upgrade(state.brightness)) render_page(&state, now_ms, now_ms / 250u);
             xSemaphoreGiveRecursive(s_lvgl_lock);
         }
         vTaskDelay(pdMS_TO_TICKS(50));
