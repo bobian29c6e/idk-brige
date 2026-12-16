@@ -13,13 +13,15 @@
 #include <string.h>
 #include <stdlib.h>
 
-#if !CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE || !CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT || !CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME || CONFIG_SECURE_BOOT
+#if !CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE || !CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT ||         \
+    !CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME || CONFIG_SECURE_BOOT
 #error Build with build-signed.sh and a clean OTA configuration
 #endif
 
 #define TAG "OTAKULINK_OTA"
 #define CHUNK 32768
-static const char *const phases[] = {"idle","pairing","receiving","verifying","rebooting","testing","success","failed","rollback"};
+static const char *const phases[] = {"idle",    "pairing", "receiving", "verifying", "rebooting",
+                                     "testing", "success", "failed",    "rollback"};
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static ota_view view;
 static atomic_bool frame, active;
@@ -34,7 +36,7 @@ static size_t received, total;
 static mbedtls_sha256_context hash;
 static uint8_t expected[32];
 
-static int64_t now(void) { return esp_timer_get_time()/1000; }
+static int64_t now(void) { return esp_timer_get_time() / 1000; }
 bool ota_busy(void) { return atomic_load(&active); }
 void ota_first_frame(void) { frame = true; }
 ota_view ota_screen(void)
@@ -58,28 +60,28 @@ static void phase(ota_phase p, const char *why)
 static void record(ota_phase p, const char *why)
 {
     phase(p, why);
-    if (nvs_set_str(nv,"result",phases[p]) || nvs_set_str(nv,"why",why) || nvs_commit(nv))
-        ESP_LOGE(TAG,"cannot persist OTA result");
+    if (nvs_set_str(nv, "result", phases[p]) || nvs_set_str(nv, "why", why) || nvs_commit(nv))
+        ESP_LOGE(TAG, "cannot persist OTA result");
 }
 
 static void deadline(void *arg)
 {
-    ESP_LOGE(TAG,"trial boot timeout");
+    ESP_LOGE(TAG, "trial boot timeout");
     esp_restart();
 }
 
 static esp_timer_handle_t timer;
-static bool trial;
+static atomic_bool trial;
 void ota_boot(void)
 {
     esp_ota_img_states_t state;
     trial = esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
             state == ESP_OTA_IMG_PENDING_VERIFY;
     if (trial) {
-        phase(TESTING,"");
-        esp_timer_create_args_t args = {.callback=deadline,.name="ota_trial"};
-        ESP_ERROR_CHECK(esp_timer_create(&args,&timer));
-        ESP_ERROR_CHECK(esp_timer_start_once(timer,30000000));
+        phase(TESTING, "");
+        esp_timer_create_args_t args = {.callback = deadline, .name = "ota_trial"};
+        ESP_ERROR_CHECK(esp_timer_create(&args, &timer));
+        ESP_ERROR_CHECK(esp_timer_start_once(timer, 30000000));
         ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
     }
 }
@@ -92,46 +94,53 @@ void ota_ready(void)
             vTaskDelay(pdMS_TO_TICKS(50));
         }
         if (!frame || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
-            record(FAILED,"local self-test");
+            record(FAILED, "local self-test");
             esp_ota_mark_app_invalid_rollback_and_reboot();
             esp_restart();
         }
         esp_timer_stop(timer);
         esp_task_wdt_delete(NULL);
-        trial=false;
-        record(SUCCESS,"");
+        trial = false;
+        record(SUCCESS, "");
     }
 }
 
 static unsigned build(const char *v)
 {
-    unsigned a,b,c,d;
+    unsigned a, b, c, d;
     char extra;
-    return sscanf(v,"%3u.%3u.%3u+%9u%c",&a,&b,&c,&d,&extra)==4 ? d : 0;
+    return sscanf(v, "%3u.%3u.%3u+%9u%c", &a, &b, &c, &d, &extra) == 4 ? d : 0;
 }
 
 void ota_info(cJSON *r)
 {
     const char *v = esp_app_get_description()->version;
-    cJSON_AddStringToObject(r,"device_id",id);
-    cJSON_AddStringToObject(r,"model","JC4827W543");
-    cJSON_AddStringToObject(r,"version",v);
-    cJSON_AddNumberToObject(r,"build",build(v));
-    cJSON_AddNumberToObject(r,"layout",1);
-    cJSON_AddNumberToObject(r,"capacity",target->size);
-    cJSON_AddBoolToObject(r,"ota",true);
+    cJSON_AddStringToObject(r, "device_id", id);
+    cJSON_AddStringToObject(r, "model", "JC4827W543");
+    cJSON_AddStringToObject(r, "version", v);
+    cJSON_AddNumberToObject(r, "build", build(v));
+    cJSON_AddNumberToObject(r, "layout", 1);
+    cJSON_AddNumberToObject(r, "capacity", target->size);
+    cJSON_AddBoolToObject(r, "ota", true);
 }
 
 static esp_err_t send_json(httpd_req_t *req, cJSON *obj)
 {
     char *s = cJSON_PrintUnformatted(obj);
     cJSON_Delete(obj);
-    httpd_resp_set_type(req,"application/json");
-    httpd_resp_set_hdr(req,"Cache-Control","no-store");
-    esp_err_t e = s ? httpd_resp_sendstr(req,s) : ESP_FAIL;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t e = s ? httpd_resp_sendstr(req, s) : ESP_FAIL;
     free(s);
     return e;
 }
+
+typedef struct {
+    uint8_t id[8], key[32];
+} client;
+static client clients[4];
+static bool empty(const uint8_t *key);
+static void hex(cJSON *, const char *, const void *, size_t);
 
 static esp_err_t status(httpd_req_t *req)
 {
@@ -140,97 +149,123 @@ static esp_err_t status(httpd_req_t *req)
     char why[sizeof(reason)];
     taskENTER_CRITICAL(&mux);
     ota_view v = view;
-    memcpy(why,reason,sizeof(why));
+    memcpy(why, reason, sizeof(why));
     taskEXIT_CRITICAL(&mux);
-    cJSON_AddStringToObject(r,"state",phases[v.phase]);
-    cJSON_AddStringToObject(r,"reason",why);
-    cJSON_AddNumberToObject(r,"percent",v.percent);
-    cJSON_AddStringToObject(r,"partition",esp_ota_get_running_partition()->label);
-    return send_json(req,r);
+    cJSON_AddStringToObject(r, "state", phases[v.phase]);
+    cJSON_AddStringToObject(r, "reason", why);
+    cJSON_AddNumberToObject(r, "percent", v.percent);
+    cJSON_AddStringToObject(r, "partition", esp_ota_get_running_partition()->label);
+    client snapshot[4] = {0};
+    size_t bytes = sizeof(snapshot);
+    nvs_get_blob(nv, "clients", snapshot, &bytes);
+    cJSON *list = cJSON_AddArrayToObject(r, "clients");
+    for (int i = 0; i < 4; i++)
+        if (!empty(snapshot[i].key)) {
+            cJSON *item = cJSON_CreateObject();
+            hex(item, "id", snapshot[i].id, 8);
+            cJSON_AddItemToArray(list, item);
+        }
+    return send_json(req, r);
 }
 
 static void stop(const char *why)
 {
-    if (writer) esp_ota_abort(writer);
+    if (writer)
+        esp_ota_abort(writer);
     writer = 0;
     mbedtls_sha256_free(&hash);
-    record(FAILED,why);
+    record(FAILED, why);
 }
 
 static bool newer(const uint8_t *p, size_t len)
 {
-    if (len < sizeof(esp_image_header_t)+8+sizeof(esp_app_desc_t)) return false;
+    if (len < sizeof(esp_image_header_t) + 8 + sizeof(esp_app_desc_t))
+        return false;
     esp_image_header_t h;
     esp_app_desc_t app;
-    memcpy(&h,p,sizeof(h));
-    memcpy(&app,p+sizeof(h)+8,sizeof(app));
+    memcpy(&h, p, sizeof(h));
+    memcpy(&app, p + sizeof(h) + 8, sizeof(app));
     const esp_app_desc_t *cur = esp_app_get_description();
     if (h.magic != ESP_IMAGE_HEADER_MAGIC || h.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID ||
         app.magic_word != ESP_APP_DESC_MAGIC_WORD ||
-        memcmp(cur->project_name,app.project_name,sizeof(app.project_name)) ||
-        !memchr(app.version,0,32) || build(app.version)<=build(cur->version)) return false;
-    unsigned a,b,c,d,e,f;
-    sscanf(app.version,"%3u.%3u.%3u",&a,&b,&c);
-    sscanf(cur->version,"%3u.%3u.%3u",&d,&e,&f);
-    if ((a*1000+b)*1000+c <= (d*1000+e)*1000+f) return false;
+        memcmp(cur->project_name, app.project_name, sizeof(app.project_name)) ||
+        !memchr(app.version, 0, 32) || build(app.version) <= build(cur->version))
+        return false;
+    unsigned a, b, c, d, e, f;
+    sscanf(app.version, "%3u.%3u.%3u", &a, &b, &c);
+    sscanf(cur->version, "%3u.%3u.%3u", &d, &e, &f);
+    if ((a * 1000 + b) * 1000 + c <= (d * 1000 + e) * 1000 + f)
+        return false;
     taskENTER_CRITICAL(&mux);
-    memcpy(view.version,app.version,32);
-    view.percent=0;
+    memcpy(view.version, app.version, 32);
+    view.percent = 0;
     taskEXIT_CRITICAL(&mux);
     return true;
 }
 
 // Only the worker touches the OTA handle. Boot selection is a separate authenticated step.
-static bool write_chunk(const uint8_t *p,size_t n,size_t offset,size_t size,const uint8_t digest[32])
+static bool write_chunk(const uint8_t *p, size_t n, size_t offset, size_t size, const uint8_t digest[32])
 {
     if (!offset) {
-        if (ota_busy() || size>target->size || size<8192 || size%4096 || !newer(p,n)) return false;
-        start=last=now();
-        total=size;
-        received=0;
-        memcpy(expected,digest,32);
-        phase(RECEIVING,"");
+        if (ota_busy() || size > target->size || size < 8192 || size % 4096 || !newer(p, n))
+            return false;
+        start = last = now();
+        total = size;
+        received = 0;
+        memcpy(expected, digest, 32);
+        phase(RECEIVING, "");
         mbedtls_sha256_init(&hash);
-        if (esp_ota_begin(target,OTA_WITH_SEQUENTIAL_WRITES,&writer) || mbedtls_sha256_starts(&hash,0)) {
-            stop("begin"); return false;
+        if (esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &writer) ||
+            mbedtls_sha256_starts(&hash, 0)) {
+            stop("begin");
+            return false;
         }
     }
-    if (!writer || offset!=received || size!=total || n>total-received ||
-        memcmp(expected,digest,32) || !n) return false;
-    for (size_t i=0;i<n;i+=4096) {
-        size_t len=n-i>4096?4096:n-i;
-        if (esp_ota_write(writer,p+i,len) || mbedtls_sha256_update(&hash,p+i,len)) {
-            stop("flash write"); return false;
+    if (!writer || offset != received || size != total || n > total - received ||
+        memcmp(expected, digest, 32) || !n)
+        return false;
+    for (size_t i = 0; i < n; i += 4096) {
+        size_t len = n - i > 4096 ? 4096 : n - i;
+        if (esp_ota_write(writer, p + i, len) || mbedtls_sha256_update(&hash, p + i, len)) {
+            stop("flash write");
+            return false;
         }
     }
-    received+=n;
-    last=now();
+    received += n;
+    last = now();
     taskENTER_CRITICAL(&mux);
-    view.percent=received*100/total;
+    view.percent = received * 100 / total;
     taskEXIT_CRITICAL(&mux);
-    if (received==total) {
-        phase(VERIFYING,"");
+    if (received == total) {
+        phase(VERIFYING, "");
         uint8_t actual[32];
-        if (mbedtls_sha256_finish(&hash,actual) || memcmp(actual,expected,32)) {
-            stop("sha256"); return false;
+        if (mbedtls_sha256_finish(&hash, actual) || memcmp(actual, expected, 32)) {
+            stop("sha256");
+            return false;
         }
         mbedtls_sha256_free(&hash);
-        esp_err_t err=esp_ota_end(writer);
-        writer=0;
-        if (err) { stop("image/signature"); return false; }
-        last=now();
+        esp_err_t err = esp_ota_end(writer);
+        writer = 0;
+        if (err) {
+            stop("image/signature");
+            return false;
+        }
+        last = now();
     }
     return true;
 }
 
 static bool commit_image(void)
 {
-    if (ota_screen().phase!=VERIFYING || writer || received!=total) return false;
-    if (nvs_set_str(nv,"attempt",view.version) || nvs_commit(nv) || esp_ota_set_boot_partition(target)) {
-        stop("boot partition"); return false;
+    if (ota_screen().phase != VERIFYING || writer || received != total)
+        return false;
+    if (nvs_set_str(nv, "attempt", view.version) || nvs_commit(nv) ||
+        esp_ota_set_boot_partition(target)) {
+        stop("boot partition");
+        return false;
     }
-    record(REBOOTING,"");
-    restart=now()+1200;
+    record(REBOOTING, "");
+    restart = now() + 1200;
     return true;
 }
 
@@ -240,26 +275,28 @@ static void worker(void *arg)
 {
     for (;;) {
         httpd_req_t *req;
-        if (xQueueReceive(queue,&req,pdMS_TO_TICKS(100))) {
+        if (xQueueReceive(queue, &req, pdMS_TO_TICKS(100))) {
             request(req);
             httpd_req_async_handler_complete(req);
-            pending=false;
+            pending = false;
         }
         expire_pair();
-        if (restart && now()>=restart) esp_restart();
-        if (ota_busy() && !restart && !trial && (now()-last>=15000 || now()-start>=300000))
+        if (restart && now() >= restart)
+            esp_restart();
+        if (ota_busy() && !restart && !trial && (now() - last >= 15000 || now() - start >= 300000))
             stop("transfer timeout");
     }
 }
 
 static esp_err_t dispatch(httpd_req_t *req)
 {
-    httpd_req_t *copy=NULL;
-    if (req->content_len>CHUNK || atomic_exchange(&pending,true))
-        return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"busy/size");
-    if (httpd_req_async_handler_begin(req,&copy)!=ESP_OK || !xQueueSend(queue,&copy,0)) {
-        if (copy) httpd_req_async_handler_complete(copy);
-        pending=false;
+    httpd_req_t *copy = NULL;
+    if (req->content_len > CHUNK + 72 || atomic_exchange(&pending, true))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "busy/size");
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK || !xQueueSend(queue, &copy, 0)) {
+        if (copy)
+            httpd_req_async_handler_complete(copy);
+        pending = false;
         return ESP_FAIL;
     }
     return ESP_OK;
@@ -268,38 +305,263 @@ static esp_err_t dispatch(httpd_req_t *req)
 void ota_register(httpd_handle_t server)
 {
     uint8_t mac[6];
-    ESP_ERROR_CHECK(esp_read_mac(mac,ESP_MAC_WIFI_STA));
-    snprintf(id,sizeof(id),"%02x%02x%02x%02x%02x%02x",MAC2STR(mac));
-    ESP_ERROR_CHECK(nvs_open("ota",NVS_READWRITE,&nv));
-    target=esp_ota_get_next_update_partition(NULL);
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+    snprintf(id, sizeof(id), "%02x%02x%02x%02x%02x%02x", MAC2STR(mac));
+    ESP_ERROR_CHECK(nvs_open("ota", NVS_READWRITE, &nv));
+    size_t bytes = sizeof(clients);
+    esp_err_t err = nvs_get_blob(nv, "clients", clients, &bytes);
+    if (err != ESP_ERR_NVS_NOT_FOUND)
+        ESP_ERROR_CHECK(err || bytes != sizeof(clients) ? ESP_FAIL : ESP_OK);
+    target = esp_ota_get_next_update_partition(NULL);
     ESP_ERROR_CHECK(target ? ESP_OK : ESP_FAIL);
     if (!trial) {
-        char result[24]={0}, why[48]={0}, attempt[32]={0};
-        size_t a=sizeof(result),b=sizeof(why),c=sizeof(attempt);
-        nvs_get_str(nv,"result",result,&a);
-        nvs_get_str(nv,"why",why,&b);
-        if (!nvs_get_str(nv,"attempt",attempt,&c) && strcmp(attempt,esp_app_get_description()->version)) {
-            record(ROLLBACK,*why?why:"trial reset");
-            nvs_erase_key(nv,"attempt");
+        char result[24] = {0}, why[48] = {0}, attempt[32] = {0};
+        size_t a = sizeof(result), b = sizeof(why), c = sizeof(attempt);
+        nvs_get_str(nv, "result", result, &a);
+        nvs_get_str(nv, "why", why, &b);
+        if (!nvs_get_str(nv, "attempt", attempt, &c) &&
+            strcmp(attempt, esp_app_get_description()->version)) {
+            record(ROLLBACK, *why ? why : "trial reset");
+            nvs_erase_key(nv, "attempt");
             nvs_commit(nv);
-        } else if (!strcmp(result,"success")) phase(SUCCESS,"");
-        else if (!strcmp(result,"failed")) phase(FAILED,why);
-        else if (!strcmp(result,"rollback")) phase(ROLLBACK,why);
+        } else if (!strcmp(result, "success"))
+            phase(SUCCESS, "");
+        else if (!strcmp(result, "failed"))
+            phase(FAILED, why);
+        else if (!strcmp(result, "rollback"))
+            phase(ROLLBACK, why);
     }
-    queue=xQueueCreate(1,sizeof(httpd_req_t *));
-    ESP_ERROR_CHECK(queue && xTaskCreate(worker,"ota",12288,NULL,4,NULL)==pdPASS ? ESP_OK : ESP_FAIL);
-    const char *paths[]={"/api/ota/status","/api/ota/pair","/api/ota/challenge","/api/ota/upload","/api/ota/cancel","/api/ota/revoke"};
-    for (int i=0;i<6;i++) {
-        httpd_uri_t uri={.uri=paths[i],.method=i?HTTP_POST:HTTP_GET,.handler=i?dispatch:status};
-        ESP_ERROR_CHECK(httpd_register_uri_handler(server,&uri));
+    queue = xQueueCreate(1, sizeof(httpd_req_t *));
+    ESP_ERROR_CHECK(queue && xTaskCreate(worker, "ota", 12288, NULL, 4, NULL) == pdPASS ? ESP_OK
+                                                                                        : ESP_FAIL);
+    const char *paths[] = {"/api/ota/status", "/api/ota/pair",   "/api/ota/challenge",
+                           "/api/ota/upload", "/api/ota/cancel", "/api/ota/revoke"};
+    for (int i = 0; i < 6; i++) {
+        httpd_uri_t uri = {.uri = paths[i],
+                           .method = i ? HTTP_POST : HTTP_GET,
+                           .handler = i ? dispatch : status,
+                           .user_ctx = (void *)(paths[i] + 9)};
+        ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uri));
     }
 }
 
-// Disabled until the authenticated dispatcher is installed.
-static void expire_pair(void) {}
+#include "esp_srp.h"
+#include "mbedtls/md.h"
+#include "mbedtls/dhm.h"
+#include "mbedtls/constant_time.h"
+#include "mbedtls/platform_util.h"
+
+static esp_srp_handle_t *srp;
+static int64_t locked, valid_until;
+static unsigned failures;
+static uint8_t nonce[32];
+static client *owner;
+
+static void hex(cJSON *out, const char *field, const void *data, size_t n)
+{
+    const uint8_t *p = data;
+    char *buf = malloc(n * 2 + 1);
+    if (!buf)
+        return;
+    for (size_t i = 0; i < n; i++)
+        sprintf(buf + 2 * i, "%02x", p[i]);
+    cJSON_AddStringToObject(out, field, buf);
+    free(buf);
+}
+
+static bool empty(const uint8_t *key)
+{
+    static const uint8_t zero[32];
+    return !memcmp(key, zero, 32);
+}
+
+static bool persist(client *slot, const client *next)
+{
+    client old = *slot;
+    *slot = *next;
+    if (nvs_set_blob(nv, "clients", clients, sizeof(clients)) || nvs_commit(nv)) {
+        *slot = old;
+        return false;
+    }
+    return true;
+}
+
+static void clear_pair(void)
+{
+    if (srp)
+        esp_srp_free(srp);
+    srp = NULL;
+    taskENTER_CRITICAL(&mux);
+    view.pin = 0;
+    view.expires = 0;
+    taskEXIT_CRITICAL(&mux);
+    phase(IDLE, "");
+}
+
+static void expire_pair(void)
+{
+    if (srp && now() >= view.expires)
+        clear_pair();
+}
+
+static const char *pair(const uint8_t *data, size_t n, cJSON *out)
+{
+    if (ota_busy() || now() < locked)
+        return "设备忙或配对已锁定，请稍后重试";
+    client *slot = NULL;
+    for (int i = 0; i < 4; i++)
+        if (empty(clients[i].key)) {
+            slot = &clients[i];
+            break;
+        }
+    if (!slot)
+        return "已授权四台电脑，请先撤销一台";
+    if (n == 0) {
+        if (srp)
+            return "已有配对请求，请等待配对码过期";
+        char code[7], *salt = NULL, *B = NULL;
+        int len = 0;
+        unsigned pin = 100000 + esp_random() % 900000;
+        snprintf(code, sizeof(code), "%06u", pin);
+        srp = esp_srp_init(ESP_NG_3072);
+        if (!srp || esp_srp_srv_pubkey(srp, id, strlen(id), code, 6, 16, &B, &len, &salt) != ESP_OK ||
+            !B || !salt || len <= 0 || len > 384) {
+            clear_pair();
+            return "无法启动配对";
+        }
+        int64_t end = now() + 120000;
+        taskENTER_CRITICAL(&mux);
+        view.pin = pin;
+        view.expires = end;
+        taskEXIT_CRITICAL(&mux);
+        phase(PAIRING, "");
+        hex(out, "salt", salt, 16);
+        hex(out, "B", B, len);
+        return NULL;
+    }
+    if (!srp)
+        return "配对码已失效";
+    static const uint8_t prime[384] = MBEDTLS_DHM_RFC3526_MODP_3072_P_BIN;
+    char *K = NULL, proof[64];
+    uint16_t len = 0;
+    client next = {0};
+    uint8_t digest[32];
+    // Require canonical non-zero A < N before calling the IDF Security 2 primitives.
+    bool ok = n == 448 && data[0] && memcmp(data, prime, 384) < 0 &&
+              esp_srp_get_session_key(srp, (char *)data, 384, &K, &len) == ESP_OK && len == 64 &&
+              esp_srp_exchange_proofs(srp, id, strlen(id), (char *)data + 384, proof) == ESP_OK &&
+              now() < view.expires && !mbedtls_sha256((uint8_t *)K, len, next.key, 0) &&
+              !mbedtls_sha256(next.key, 32, digest, 0);
+    clear_pair();
+    if (!ok) {
+        if (++failures >= 5) {
+            locked = now() + 300000;
+            failures = 0;
+        }
+        return "配对码错误或过期，请重新配对";
+    }
+    memcpy(next.id, digest, 8);
+    failures = 0;
+    if (!persist(slot, &next))
+        return "无法保存授权";
+    hex(out, "proof", proof, 64);
+    return NULL;
+}
+
+static const char *command(const char *action, uint8_t *body, size_t n, cJSON *out)
+{
+    if (trial || restart)
+        return "设备正在重启或自检";
+    expire_pair();
+    if (!strcmp(action, "pair"))
+        return pair(body, n, out);
+    if (!strcmp(action, "challenge")) {
+        if (ota_busy() || srp || n != 8)
+            return "设备忙";
+        client *match = NULL;
+        for (int i = 0; i < 4; i++)
+            if (!empty(clients[i].key) && !memcmp(clients[i].id, body, 8))
+                match = &clients[i];
+        if (!match)
+            return "未授权";
+        owner = match;
+    } else {
+        if (!owner || n < 32 || now() >= valid_until)
+            return "授权已过期";
+        // HMAC over fixed nonce, route name and exact bytes; rotate after every command.
+        uint8_t mac[32];
+        mbedtls_md_context_t ctx;
+        mbedtls_md_init(&ctx);
+        bool ok = !mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) &&
+                  !mbedtls_md_hmac_starts(&ctx, owner->key, 32) &&
+                  !mbedtls_md_hmac_update(&ctx, nonce, sizeof(nonce)) &&
+                  !mbedtls_md_hmac_update(&ctx, (uint8_t *)action, strlen(action)) &&
+                  !mbedtls_md_hmac_update(&ctx, body + 32, n - 32) && !mbedtls_md_hmac_finish(&ctx, mac);
+        mbedtls_md_free(&ctx);
+        if (!ok || mbedtls_ct_memcmp(mac, body, 32))
+            return "签名错误或请求重复";
+        valid_until = 0;
+        body += 32;
+        n -= 32;
+        if (!strcmp(action, "upload")) {
+            if (n < 40 || srp)
+                return "升级请求无效";
+            uint32_t offset, size;
+            memcpy(&offset, body, 4);
+            memcpy(&size, body + 4, 4);
+            bool accept = n == 40 ? (offset == total && size == total &&
+                                     !memcmp(body + 8, expected, 32) && commit_image())
+                                  : write_chunk(body + 40, n - 40, offset, size, body + 8);
+            if (!accept) {
+                if (ota_busy())
+                    stop("invalid upload");
+                return "固件型号、版本、容量、写入或签名检查失败";
+            }
+        } else if (!strcmp(action, "cancel")) {
+            if (ota_busy())
+                stop("cancelled");
+        } else if (!strcmp(action, "revoke")) {
+            if (ota_busy() || n != 8)
+                return "撤销请求无效";
+            client blank = {0};
+            for (int i = 0; i < 4; i++)
+                if (!memcmp(body, clients[i].id, 8)) {
+                    if (!persist(&clients[i], &blank))
+                        return "保存失败";
+                    if (owner == &clients[i])
+                        owner = NULL;
+                    return NULL;
+                }
+            return "未找到授权";
+        } else
+            return "命令无效";
+    }
+    esp_fill_random(nonce, sizeof(nonce));
+    valid_until = now() + 30000;
+    hex(out, "nonce", nonce, 32);
+    return NULL;
+}
+
 static void request(httpd_req_t *req)
 {
-    (void)write_chunk;
-    (void)commit_image;
-    httpd_resp_send_err(req,HTTPD_403_FORBIDDEN,"authorization required");
+    size_t n = req->content_len, at = 0;
+    uint8_t *body = malloc(n + 1);
+    int64_t since = now();
+    while (body && at < n && now() - since < 15000) {
+        int r = httpd_req_recv(req, (char *)body + at, n - at);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT)
+            continue;
+        if (r <= 0)
+            break;
+        at += r;
+    }
+    if (ota_busy() && !restart && !trial && (now() - last >= 15000 || now() - start >= 300000))
+        stop("transfer timeout");
+    cJSON *out = cJSON_CreateObject();
+    const char *err = body && at == n ? command(req->user_ctx, body, n, out) : "连接超时";
+    free(body);
+    if (err)
+        cJSON_AddStringToObject(out, "error", err);
+    cJSON_AddStringToObject(out, "device_id", id);
+    send_json(req, out);
 }

@@ -3,7 +3,17 @@
 #include "cJSON.h"
 #include <stdbool.h>
 
-typedef enum { IDLE, PAIRING, RECEIVING, VERIFYING, REBOOTING, TESTING, SUCCESS, FAILED, ROLLBACK } ota_phase;
+typedef enum {
+    IDLE,
+    PAIRING,
+    RECEIVING,
+    VERIFYING,
+    REBOOTING,
+    TESTING,
+    SUCCESS,
+    FAILED,
+    ROLLBACK
+} ota_phase;
 typedef struct {
     ota_phase phase;
     int percent;
