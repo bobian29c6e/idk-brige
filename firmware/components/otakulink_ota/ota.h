@@ -23,6 +23,7 @@ typedef struct {
 } ota_view;
 void ota_boot(void);
 void ota_first_frame(void);
+void ota_poll_started(void);
 void ota_ready(void);
 bool ota_busy(void);
 ota_view ota_screen(void);

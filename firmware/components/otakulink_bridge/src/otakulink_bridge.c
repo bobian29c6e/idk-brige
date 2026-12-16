@@ -151,6 +151,7 @@ static bool poll_snapshot(const otakulink_state_snapshot_t *state)
 
 static void bridge_task(void *argument)
 {
+    ota_poll_started();
     (void)argument;
     uint32_t generation = UINT32_MAX;
     bool reported_online = false;

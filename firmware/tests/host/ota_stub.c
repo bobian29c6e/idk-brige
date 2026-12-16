@@ -32,10 +32,41 @@ typedef struct { uint32_t magic_word, pad[3]; char version[32], project_name[32]
 static esp_app_desc_t current={.project_name="otakulink_JC4827W543_v1",.version="0.9.0+0"};
 static int64_t clock_ms;
 static int boots, invalid, trial;
+#include <setjmp.h>
+static jmp_buf reset;
+static int confirmed, rollback;
+#define esp_task_wdt_reset()
+#define pdMS_TO_TICKS(t) t
+#define vTaskDelay(t) (clock_ms+=(t))
+#define esp_ota_mark_app_valid_cancel_rollback() (confirmed++,invalid)
+#define esp_ota_mark_app_invalid_rollback_and_reboot() (rollback++)
+#define esp_restart() longjmp(reset,1)
+#define esp_timer_stop(t)
+#define esp_task_wdt_delete(t)
 #include "logic.h"
+
+static void test_trial(void)
+{
+    for (int scenario=0; scenario<4; ++scenario) {
+        trial=1;frame=poll_started=false;clock_ms=0;
+        confirmed=rollback=0;
+        invalid=scenario==2;
+        if(scenario!=0)ota_first_frame();
+        if(scenario!=1)ota_poll_started();
+        if(!setjmp(reset)) {
+            ota_ready();
+            assert(scenario==3 && confirmed==1 && !rollback && view.phase==SUCCESS);
+        } else {
+            assert(scenario<3 && rollback==1 && view.phase==FAILED);
+            if(scenario!=2)assert(!confirmed && clock_ms<=30000);
+        }
+    }
+    phase(IDLE,"");
+}
 
 int main(void)
 {
+    test_trial();
     esp_partition_t standby={1638400};
     target=&standby;
     strcpy(id,"98a316e3f7e8");

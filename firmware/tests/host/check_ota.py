@@ -41,7 +41,7 @@ typedef int esp_err_t;
 #define esp_fill_random arc4random_buf
 ''')
     (d/'logic.h').write_text(section('#define TAG','static void deadline')+
-        section('static unsigned build','void ota_info')+section('typedef struct {','static esp_err_t status')+
+        section('void ota_ready','void ota_info')+section('typedef struct {','static esp_err_t status')+
         section('static void stop','static void request')+section('static void check_timeout','static void worker')+
         section('#include "esp_srp.h"','static void request(httpd_req_t *req)\n{'))
     subprocess.run(['cc','-std=gnu11','-Wno-pointer-sign','-Wno-format',f'-I{d}',f'-I{ota}',f'-I{mbed}/include',

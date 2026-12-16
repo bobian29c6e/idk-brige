@@ -26,7 +26,7 @@ static const char *const phases[] = {"idle",    "pairing", "receiving", "verifyi
                                      "testing", "success", "failed",    "rollback"};
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static ota_view view;
-static atomic_bool frame, active;
+static atomic_bool frame, poll_started, active;
 static char id[13], reason[48];
 static nvs_handle_t nv;
 static QueueHandle_t queue;
@@ -41,6 +41,7 @@ static uint8_t expected[32];
 static int64_t now(void) { return esp_timer_get_time() / 1000; }
 bool ota_busy(void) { return atomic_load(&active); }
 void ota_first_frame(void) { frame = true; }
+void ota_poll_started(void) { poll_started = true; }
 ota_view ota_screen(void)
 {
     taskENTER_CRITICAL(&mux);
@@ -91,12 +92,12 @@ void ota_boot(void)
 void ota_ready(void)
 {
     if (trial) {
-        while (!frame && now() < 28500) {
+        while ((!frame || !poll_started) && now() < 28500) {
             esp_task_wdt_reset();
             vTaskDelay(pdMS_TO_TICKS(50));
         }
-        if (!frame || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
-            record(FAILED, "local self-test");
+        if (!frame || !poll_started || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+            record(FAILED, !frame ? "LCD first frame" : !poll_started ? "poll task" : "confirm image");
             esp_ota_mark_app_invalid_rollback_and_reboot();
             esp_restart();
         }
@@ -331,6 +332,10 @@ void ota_register(httpd_handle_t server)
             record(ROLLBACK, *why ? why : "trial reset");
             nvs_erase_key(nv, "attempt");
             nvs_commit(nv);
+        } else if (!strcmp(result, "rebooting") && *attempt && !strcmp(attempt, esp_app_get_description()->version)) {
+            esp_ota_img_states_t state;
+            if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+                state == ESP_OTA_IMG_VALID) record(SUCCESS, "");
         } else if (!strcmp(result, "success"))
             phase(SUCCESS, "");
         else if (!strcmp(result, "failed"))
