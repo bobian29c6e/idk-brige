@@ -19,3 +19,4 @@ windows-app/**/obj/
 
 # Host-test binaries
 firmware/tests/host/test_core
+firmware/build-*/

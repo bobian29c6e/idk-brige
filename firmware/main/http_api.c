@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define OTAKULINK_FIRMWARE_VERSION "0.1.0"
+#include "esp_app_desc.h"
 
 static const char *TAG = "OTAKULINK_HTTP";
 static httpd_handle_t s_server;
@@ -104,7 +104,7 @@ static esp_err_t info_handler(httpd_req_t *req)
         free(state);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
     }
-    cJSON_AddStringToObject(root, "firmware", OTAKULINK_FIRMWARE_VERSION);
+    cJSON_AddStringToObject(root, "firmware", esp_app_get_description()->version);
     cJSON_AddStringToObject(root, "ip", network.ip);
     cJSON_AddStringToObject(root, "ssid", network.ssid);
     cJSON_AddStringToObject(root, "bridge", state->bridge);
