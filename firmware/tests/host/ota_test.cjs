@@ -27,9 +27,10 @@ async function pair(wrong=false){
   return client.key;
 }
 async function test(){
-  const image=new Uint8Array(fs.readFileSync('build-ota/otakulink_JC4827W543_v1.bin'));
+  const image=new Uint8Array(fs.readFileSync(process.env.OTA_TEST_BIN || 'build-ota/otakulink_JC4827W543_v1.bin'));
   const device={capacity:1638400,model:'JC4827W543',layout:1,version:'0.9.0+0',build:0};
   const f=await verify(image,device);
+  if(process.env.OTA_TEST_BIN)await verify(image,{...device,version:'1.0.0+1',build:1});
   if(process.env.OTA_BROWSER)return require('./ota_browser.cjs')({call,html,id,image,v:f.v,hex,sha});
   for(const i of [0,12,80,500,image.length-4096+812,image.length-1]){
     const copy=image.slice();copy[i]^=1;await assert.rejects(verify(copy,device));
