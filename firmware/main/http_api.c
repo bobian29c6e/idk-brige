@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "http_api.h"
 
 #include "otakulink_core.h"
@@ -104,6 +105,7 @@ static esp_err_t info_handler(httpd_req_t *req)
         free(state);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
     }
+    ota_info(root);
     cJSON_AddStringToObject(root, "firmware", esp_app_get_description()->version);
     cJSON_AddStringToObject(root, "ip", network.ip);
     cJSON_AddStringToObject(root, "ssid", network.ssid);
@@ -367,6 +369,7 @@ static bool request_boundary(httpd_req_t *req, char *out, size_t out_size)
 
 static esp_err_t sprite_upload_handler(httpd_req_t *req)
 {
+    if (ota_busy()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA busy");
     if (req->content_len <= 0 || req->content_len > OTAKULINK_GIF_MAX_BYTES + 2048) {
         httpd_resp_set_status(req, "413 Payload Too Large");
         return httpd_resp_sendstr(req, "GIF must be 512KB or smaller");
@@ -419,6 +422,7 @@ static esp_err_t sprite_upload_handler(httpd_req_t *req)
 
 static esp_err_t sprite_download_handler(httpd_req_t *req)
 {
+    if (ota_busy()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA busy");
     const char *path = otakulink_sprite_path();
     FILE *file = fopen(path, "rb");
     if (file == NULL) {
@@ -451,6 +455,7 @@ static esp_err_t sprite_download_handler(httpd_req_t *req)
 
 static esp_err_t sprite_frames_upload_handler(httpd_req_t *req)
 {
+    if (ota_busy()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA busy");
     if (req->content_len < OTAKULINK_SPRITE_HEADER_SIZE ||
         req->content_len > OTAKULINK_SPRITE_MAX_BYTES) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid sprite frame package size");
@@ -485,6 +490,7 @@ static esp_err_t sprite_frames_upload_handler(httpd_req_t *req)
 
 static esp_err_t sprite_reset_handler(httpd_req_t *req)
 {
+    if (ota_busy()) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA busy");
     if (otakulink_sprite_reset() != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                    "failed to reset sprite");
@@ -563,7 +569,7 @@ esp_err_t otakulink_http_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
-    config.max_uri_handlers = 20;
+    config.max_uri_handlers = 32;
     config.stack_size = 8192;
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.open_fn = log_setup_socket;
@@ -593,6 +599,7 @@ esp_err_t otakulink_http_start(void)
                                      .handler = sprite_reset_handler};
     const httpd_uri_t captive_redirect = {.uri = "/*", .method = HTTP_GET,
                                           .handler = captive_redirect_handler};
+    ota_register(s_server);
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &root));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &info));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &display));

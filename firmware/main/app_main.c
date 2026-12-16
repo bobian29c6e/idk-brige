@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "http_api.h"
 #include "otakulink_bridge.h"
 #include "otakulink_display.h"
@@ -13,13 +14,10 @@ static const char *TAG = "OTAKULINK_APP";
 
 void app_main(void)
 {
+    ota_boot();
     esp_err_t log_err = otakulink_logs_init();
     if (log_err != ESP_OK) ESP_LOGW(TAG, "日志初始化失败: %s", esp_err_to_name(log_err));
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
     ESP_ERROR_CHECK(err);
     ESP_ERROR_CHECK(otakulink_state_init());
     ESP_ERROR_CHECK(otakulink_sprite_init());
@@ -35,4 +33,5 @@ void app_main(void)
     otakulink_logs_start_clock();
     ESP_ERROR_CHECK(otakulink_http_start());
     ESP_ERROR_CHECK(otakulink_bridge_start());
+    ota_ready();
 }

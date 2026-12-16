@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "otakulink_network.h"
 
 #include "otakulink_core.h"
@@ -282,7 +283,8 @@ static void network_event(void *argument,
 {
     (void)argument;
     if (event_base == OTAKULINK_RECOVERY_EVENT) {
-        check_bridge_recovery();
+        if (ota_busy()) s_bridge_watch_since_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        else check_bridge_recovery();
         return;
     }
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_START) {

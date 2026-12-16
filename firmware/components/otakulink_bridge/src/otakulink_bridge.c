@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "otakulink_bridge.h"
 
 #include "otakulink_core.h"
@@ -154,6 +155,7 @@ static void bridge_task(void *argument)
     uint32_t generation = UINT32_MAX;
     bool reported_online = false;
     while (true) {
+        if (ota_busy()) { close_client(); vTaskDelay(pdMS_TO_TICKS(250)); continue; }
         otakulink_network_info_t network;
         otakulink_network_get_info(&network);
         if (!network.connected) {

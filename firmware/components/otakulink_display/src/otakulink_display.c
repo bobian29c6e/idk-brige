@@ -1,3 +1,4 @@
+#include "ota.h"
 #include "otakulink_display.h"
 
 #include "codex_sprite.h"
@@ -269,6 +270,7 @@ static esp_err_t present_canvas(void)
             return err;
         }
     }
+    ota_first_frame();
     return ESP_OK;
 }
 
