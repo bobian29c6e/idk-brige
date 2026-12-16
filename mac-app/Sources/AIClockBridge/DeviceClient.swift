@@ -5,6 +5,8 @@ import Foundation
 // available straight from the menu bar. Device address persists in defaults.
 
 struct DeviceInfo {
+    var firmware = ""
+    var otaID = ""
     var ip = ""
     var ssid = ""
     var bridge = ""
@@ -27,6 +29,8 @@ struct DeviceInfo {
                           userInfo: [NSLocalizedDescriptionKey: "设备响应解析失败"])
         }
         var info = DeviceInfo()
+        info.firmware = obj["firmware"] as? String ?? ""
+        if obj["ota"] as? Bool == true { info.otaID = obj["device_id"] as? String ?? "" }
         info.ip = obj["ip"] as? String ?? ""
         info.ssid = obj["ssid"] as? String ?? ""
         info.bridge = obj["bridge"] as? String ?? ""

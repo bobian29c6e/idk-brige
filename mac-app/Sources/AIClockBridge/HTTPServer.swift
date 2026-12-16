@@ -25,10 +25,20 @@ final class HTTPServer {
         self.postRoutes = postRoutes
     }
 
-    func start() throws {
+    private var local = false
+    func stop() { listener?.cancel() }
+
+    func start(localReady: ((UInt16) -> Void)? = nil) throws {
+        local = localReady != nil
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        if local { params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any) }
         let listener = try NWListener(using: params, on: port)
+        if let localReady {
+            listener.stateUpdateHandler = { [weak listener] state in
+                if case .ready = state, let p = listener?.port { localReady(p.rawValue) }
+            }
+        }
         listener.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
         listener.start(queue: queue)
         self.listener = listener
@@ -72,6 +82,13 @@ final class HTTPServer {
             let method = parts.count >= 1 ? String(parts[0]).uppercased() : "GET"
             let path = parts.count >= 2 ? String(parts[1]) : "/"
 
+            if local {
+                let hosts = headerLines.filter { $0.lowercased().hasPrefix("host:") }
+                guard let p = listener?.port, hosts.count == 1,
+                      hosts[0].dropFirst(5).trimmingCharacters(in: .whitespaces) == "127.0.0.1:\(p.rawValue)" else {
+                    reject(conn, status: "403 Forbidden"); return
+                }
+            }
             // POST bodies: wait until Content-Length bytes have arrived.
             var contentLength = 0
             var hasContentLength = false
@@ -127,7 +144,7 @@ final class HTTPServer {
             let ip = String(host.debugDescription.split(separator: "%").first ?? "")
             if !ip.isEmpty { onRequest?(clean, ip) }
         }
-        routeQueue.async { [routes, postRoutes] in
+        routeQueue.async { [routes, postRoutes, local] in
             let body: Data
             let statusLine: String
             let contentType: String
@@ -138,7 +155,7 @@ final class HTTPServer {
             } else if method == "GET", let provider = routes[clean] {
                 body = provider()
                 statusLine = "200 OK"
-                contentType = "application/json"
+                contentType = local ? "text/html; charset=utf-8" : "application/json"
             } else {
                 body = Data("not found".utf8)
                 statusLine = "404 Not Found"
@@ -147,7 +164,7 @@ final class HTTPServer {
             let header = "HTTP/1.1 \(statusLine)\r\n"
                 + "Content-Type: \(contentType)\r\n"
                 + "Content-Length: \(body.count)\r\n"
-                + "Access-Control-Allow-Origin: *\r\n"
+                + (local ? "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n" : "Access-Control-Allow-Origin: *\r\n")
                 + "Connection: \(remainder == nil ? "close" : "keep-alive")\r\n\r\n"
             var response = Data(header.utf8)
             response.append(body)

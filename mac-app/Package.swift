@@ -12,7 +12,8 @@ let package = Package(
         .executableTarget(
             name: "AIClockBridge",
             path: "Sources/AIClockBridge",
-            exclude: ["Resources"]
+            exclude: ["Resources/AppIcon.icns", "Resources/codex-logo.png", "Resources/happy-mac.png"],
+            resources: [.copy("Resources/OTA.html")]
         ),
         .testTarget(
             name: "AIClockBridgeTests",

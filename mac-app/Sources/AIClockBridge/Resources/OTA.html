@@ -1,0 +1,229 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>OtakuLink · 固件升级</title>
+<style>
+:root{color-scheme:dark;--mint:#79dbba}body{margin:0;background:#101214;color:#f7fafb;font:15px/1.55 system-ui}
+main{max-width:440px;margin:7vh auto;padding:32px;background:#1c2024;border-radius:22px;border:1px solid #333a40}
+h1{font-size:26px;margin:4px 0 24px}small{color:var(--mint);letter-spacing:2px}
+p,summary{color:#b3bdc7}button,.pick{cursor:pointer;font:inherit;font-weight:550;padding:10px 18px;border:0;border-radius:11px;color:white;background:#353d43}
+.pick{text-align:center;display:block;margin:22px 0}button:disabled{opacity:.45;cursor:default}
+#start{background:var(--mint);color:#10281f}footer{display:flex;gap:10px;justify-content:flex-end}
+progress{accent-color:var(--mint);width:100%;height:12px}output{display:block;min-height:48px;padding:10px 0;white-space:pre-line}
+details{margin-top:24px;border-top:1px solid #3d434a;padding-top:16px}summary{cursor:pointer}
+#clients button{margin:8px;font-size:13px;padding:6px 10px}#target,#fileInfo{white-space:pre-line}#fileInfo{color:var(--mint)}
+@media(max-width:510px){main{margin:12px;padding:20px}}
+</style>
+<main><small>OTAKULINK</small><h1>固件升级</h1>
+<p id="target">正在核对设备…</p>
+<label class="pick">选择固件文件…<input hidden type="file" id="file" accept=".bin" disabled></label>
+<p id="fileInfo"></p><progress max="100" value="0"></progress>
+<output aria-live="polite"></output>
+<footer><button id="cancel" disabled>取消</button><button id="start" disabled>开始升级</button></footer>
+<details><summary>管理升级授权</summary><div id="clients"></div><button id="pair">授权这台电脑</button></details>
+</main>
+<script>
+'use strict';
+const spki='MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnyuw9Sjlk3lPCF5t05qkx0JEREdoJx277SG/zgBz2z4673GzNHAmM1qtOKoLQNgxZ1wOtAINNxvE9GbB+xVVUlcpYtBcejMpoca2P3ry3283SVyItNfY+o9Ptj7rZY7IURgLtaeV5O+kgui4nWzaFsasSJzUIDqUWxMpCH6t0RcaKoG+fMRXtYQ46uhwW4uViIRIfJloKUa0serK9k64YgreG8xbonBPv1xdvNJCaLQqSqDJMRxrYU6+/nf50arcEbWxllSTv5wR608uKxnhul0Iu3EIlMRYs4V0MT81CtSiKVCg1/p41hpsmGjvma2tS+nFPUca4QU6dlw5otHe6LN11+gKkMG1757BKdj8OB8egyvdpUXynrc7Z6duXPGPS4EAMcmLPcMmSS+lTV4AIvti82xp5OMDvYFg2IxzlhvPrve8A16dd+oxoxztHKNdADjOAutOha7nzmsHQ+7WTsocKjLQd9+nXUKyC1BzePir9/lU2KU42VgP1OlK/ztdAgMBAAE=';
+const prime=BigInt('0xFFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF');
+const bytes=s=>new TextEncoder().encode(s);
+const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+function raw(h){
+  if(!/^(?:[0-9a-f]{2})+$/i.test(h))throw Error('无效的设备响应');
+  return Uint8Array.from(h.match(/../g),x=>parseInt(x,16));
+}
+function concat(...parts){
+  const r=new Uint8Array(parts.reduce((n,v)=>n+v.length,0));
+  let pos=0;
+  for(const p of parts){r.set(p,pos);pos+=p.length}
+  return r;
+}
+const sha=async b=>new Uint8Array(await crypto.subtle.digest('SHA-256',b));
+const H=async(...parts)=>new Uint8Array(await crypto.subtle.digest('SHA-512',concat(...parts)));
+const num=b=>BigInt('0x'+hex(b));
+function bin(n,width=0){
+  const h=n.toString(16);
+  return raw(h.padStart(Math.max(width*2,h.length+(h.length%2)),'0'));
+}
+function pow(x,e){
+  let y=1n;
+  for(;e;e>>=1n,x=x*x%prime)if(e&1n)y=y*x%prime;
+  return y;
+}
+async function srp(id,code,salt,B){
+  const b=num(B);
+  if(!b || b>=prime || salt.length!==16)throw Error('配对参数错误');
+  const g=5n,G=bin(g,384),N=bin(prime);
+  let a,A;
+  do{
+    a=num(crypto.getRandomValues(new Uint8Array(32)));
+    A=bin(pow(g,a));
+  }while(A.length!==384);
+  const k=num(await H(N,G)),u=num(await H(A,bin(b,384)));
+  if(!u)throw Error('配对参数错误');
+  const x=num(await H(salt,await H(bytes(id+':'+code))));
+  const S=pow((b+prime-k*pow(g,x)%prime)%prime,a+u*x);
+  if(!S)throw Error('配对失败');
+  const K=await H(bin(S)),gh=await H(G);
+  const M=await H((await H(N)).map((x,i)=>x^gh[i]),await H(bytes(id)),salt,A,B,K);
+  return {body:concat(A,M),proof:hex(await H(A,M,K)),key:await sha(K)};
+}
+function version(v){
+  const match=/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\+(\d{1,9})$/.exec(v);
+  if(!match)throw Error('版本格式无效');
+  return [+match[1]*1000000 + +match[2]*1000 + +match[3],+match[4]];
+}
+function crc(b){
+  let c=-1;
+  for(const v of b){c^=v;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0)}
+  return (~c)>>>0;
+}
+async function verify(image,device){
+  if(image.length>device.capacity || image.length<8192 || image.length%4096)throw Error('固件大小无效或超过容量');
+  const d=new DataView(image.buffer,image.byteOffset,image.length);
+  const text=at=>new TextDecoder().decode(image.slice(at,at+32)).split('\0')[0];
+  if(image[0]!==233 || d.getUint16(12,true)!==9 || d.getUint32(32,true)!==0xabcd5432 ||
+     text(80)!=='otakulink_JC4827W543_v1' || device.model!=='JC4827W543' || device.layout!==1)
+    throw Error('芯片、设备型号或分区布局不匹配');
+  const sig=image.slice(-4096),data=image.subarray(0,image.length-4096);
+  const key=await crypto.subtle.importKey('spki',Uint8Array.from(atob(spki),c=>c.charCodeAt(0)),{name:'RSA-PSS',hash:'SHA-256'},true,['verify']);
+  const jwk=await crypto.subtle.exportKey('jwk',key);
+  const modulus=btoa(String.fromCharCode(...sig.slice(36,420).reverse())).replaceAll('+','-').replaceAll('/','_');
+  if(sig[0]!==231 || sig[1]!==2 || modulus!==jwk.n || new DataView(sig.buffer).getUint32(420,true)!==65537 ||
+     crc(sig.subarray(0,1196))!==new DataView(sig.buffer).getUint32(1196,true) ||
+     hex(await sha(data))!==hex(sig.slice(4,36)) ||
+     !await crypto.subtle.verify({name:'RSA-PSS',saltLength:32},key,sig.slice(812,1196).reverse(),data))
+    throw Error('固件签名无效或文件已损坏');
+  const v=text(48),[sem,build]=version(v);
+  if(sem<=version(device.version)[0] || build<=device.build)throw Error('请选择更高版本的固件');
+  return {v,image,digest:await sha(image)};
+}
+async function authenticate(key,nonce,action,payload){
+  const secret=await crypto.subtle.importKey('raw',key,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const tag=await crypto.subtle.sign('HMAC',secret,concat(raw(nonce),bytes(action),payload));
+  return concat(new Uint8Array(tag),payload);
+}
+function chunk(f,at){
+  const buf=new DataView(new ArrayBuffer(8));
+  buf.setUint32(0,at,true);buf.setUint32(4,f.image.length,true);
+  return concat(new Uint8Array(buf.buffer),f.digest,f.image.slice(at,at+32768));
+}
+// UI
+const $=s=>document.querySelector(s);
+const [id,ip,mode]=location.hash.slice(1).split(',');
+const show=s=>$('output').textContent=s;
+let device,firmware,key,nonce,stop=false,busy=false;
+async function call(path,body=new Uint8Array()){
+  const r=await fetch('./'+path,{method:'POST',body,cache:'no-store',redirect:'error'});
+  if(!r.ok)throw Error('连接中断，请重新打开升级页');
+  const data=await r.json();
+  if(data.error)throw Error(data.error);
+  if(path!=='key' && data.device_id!==id)throw Error('设备已改变，操作已停止');
+  return data;
+}
+const keyID=async()=> (await sha(key)).slice(0,8);
+async function refresh(){
+  device=await call('status');
+  $('#target').textContent=ip+'  ·  '+device.model+'  ·  '+id+'\n当前版本  v'+device.version;
+  const local=(await call('key')).key;
+  key=local?raw(local):null;
+  const mine=key?hex(await keyID()):'';
+  if(!device.clients.some(c=>c.id===mine))key=null;
+  $('#pair').hidden=!!key;
+  $('#clients').replaceChildren();
+  for(const client of device.clients){
+    const row=document.createElement('div');
+    row.textContent=(client.id===mine?'本机 · ':'电脑 · ')+client.id;
+    if(key){
+      const btn=document.createElement('button');
+      btn.textContent='撤销';
+      btn.onclick=()=>run(async()=>{
+        if(!confirm('撤销 '+client.id+' 的升级权限？'))return;
+        await challenge();await signed('revoke',raw(client.id));
+        if(client.id===mine)await call('key',new Uint8Array(1));
+        await refresh();show('授权已撤销');
+      });
+      row.append(btn);
+    }
+    $('#clients').append(row);
+  }
+}
+async function pair(){
+  show('正在请求配对码…');
+  const p=await call('pair');
+  const code=prompt('输入 ESP 屏幕上的六位配对码，120 秒内有效');
+  if(!/^\d{6}$/.test(code||''))throw Error('已取消，配对码将在 120 秒内失效');
+  const s=await srp(id,code,raw(p.salt),raw(p.B));
+  if((await call('pair',s.body)).proof!==s.proof)throw Error('设备身份验证失败');
+  await call('key',s.key);await refresh();
+  if(!key)throw Error('本机密钥未保存');
+  show('这台电脑已授权');
+}
+async function challenge(){nonce=(await call('challenge',await keyID())).nonce}
+async function signed(action,payload){
+  const r=await call(action,await authenticate(key,nonce,action,payload));
+  nonce=r.nonce;
+}
+async function upgrade(){
+  if(!key)await pair();
+  const f=firmware;
+  await challenge();
+  $('#cancel').disabled=false;
+  const end=Date.now()+300000;
+  try{
+    for(let at=0;at<f.image.length;at+=32768){
+      if(stop || Date.now()>end)throw Error(stop?'操作已取消':'传输超过五分钟');
+      await signed('upload',chunk(f,at));
+      const percent=Math.floor(Math.min(at+32768,f.image.length)*100/f.image.length);
+      $('progress').value=percent;show('正在写入备用固件分区  '+percent+'%');
+    }
+    if(stop)throw Error('操作已取消');
+  }catch(e){
+    try{await signed('cancel',new Uint8Array())}catch{}
+    throw e;
+  }finally{$('#cancel').disabled=true}
+  show('正在切换固件，等待设备重启并自检…');
+  firmware=null;
+  // A lost final ACK can mean the device already restarted.
+  try{await signed('upload',chunk(f,f.image.length))}catch{}
+  for(let i=0;i<40;i++){
+    await new Promise(resolve=>setTimeout(resolve,1500));
+    let s;
+    try{s=await call('status')}catch{continue}
+    if(s.state==='rollback'||s.state==='failed')throw Error('设备未升级或已回滚  '+s.reason);
+    if(s.state==='success' && s.version===f.v && s.build===version(f.v)[1]){
+      await refresh();show('升级成功，已确认 v'+f.v);return;
+    }
+  }
+  throw Error('尚未确认自检结果，请重新查看设备版本');
+}
+async function run(fn){
+  if(busy)return;
+  busy=true;stop=false;
+  $('#start').disabled=$('#file').disabled=$('#pair').disabled=true;
+  try{await fn()}catch(e){show(e.message)}
+  finally{
+    busy=false;
+    $('#file').disabled=!device;
+    $('#start').disabled=!firmware;
+    $('#pair').disabled=!device;
+  }
+}
+$('#file').onchange=()=>run(async()=>{
+  const f=$('#file').files[0];
+  firmware=null;$('#fileInfo').textContent='';$('progress').value=0;
+  if(!f)return;
+  if(f.size>device.capacity)throw Error('文件超过设备容量');
+  firmware=await verify(new Uint8Array(await f.arrayBuffer()),device);
+  $('#fileInfo').textContent='新版本  v'+firmware.v+'  ·  '+(f.size/1048576).toFixed(2)+' MiB';
+  show('✓ 型号匹配　✓ 签名有效　✓ 空间充足');
+});
+$('#start').onclick=()=>run(upgrade);
+$('#cancel').onclick=()=>{stop=true;show('正在取消…')};
+$('#pair').onclick=()=>run(pair);
+$('details').open=mode==='manage';
+run(async()=>{
+  await refresh();
+  show(device.state==='rollback'?'上次升级已回滚  '+device.reason:'请选择签名的 .bin 固件');
+});
+</script></html>

@@ -32,6 +32,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let codexUsageItem = NSMenuItem(title: "Codex …", action: nil, keyEquivalent: "")
     private let deviceInfoItem = NSMenuItem(title: "设备：未设置", action: nil, keyEquivalent: "")
     private let devicesItem = NSMenuItem(title: "已连接设备（0）", action: nil, keyEquivalent: "")
+    private var upgrade: UpgradeSession?
     private let devicesMenu = NSMenu()
     private var devicesTimer: Timer?
 
@@ -123,6 +124,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         refreshUsageLines()
         refreshDeviceSection()
         refreshDeviceList()
+        for row in devicesMenu.items { loadVersion(row) }
         devicesTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refreshDeviceList() }
         devicesTimer = timer
@@ -146,9 +148,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if devicesMenu.items.compactMap({ $0.representedObject as? String }) != addresses {
             devicesMenu.removeAllItems()
             for ip in addresses {
-                let item = makeItem(ip, #selector(selectListedDevice(_:)))
+                let item = NSMenuItem(title: ip, action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                sub.autoenablesItems = false
+                item.submenu = sub
+                let select = makeItem("设为当前控制设备", #selector(selectListedDevice(_:)))
+                select.representedObject = ip
+                sub.addItem(select)
+                sub.addItem(NSMenuItem(title: "正在读取版本…", action: nil, keyEquivalent: ""))
+                sub.items[1].isEnabled = false
+                for title in ["查看设备日志", "下载设备日志", "固件升级…", "管理升级授权…"] {
+                    let action = makeItem(title, #selector(deviceAction(_:)))
+                    action.tag = sub.items.count
+                    action.representedObject = ip
+                    action.isEnabled = action.tag < 4
+                    sub.addItem(action)
+                }
                 item.representedObject = ip
                 devicesMenu.addItem(item)
+                loadVersion(item)
             }
         }
         if addresses.isEmpty, devicesMenu.items.isEmpty {
@@ -164,6 +182,44 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let selected = ip == selectedIP
             item.title = "\(ip) · \(state)\(selected ? " · 当前控制" : "")"
             item.state = selected ? .on : .off
+        }
+    }
+
+    private func loadVersion(_ row: NSMenuItem) {
+        guard let ip = row.representedObject as? String, let sub = row.submenu,
+              let url = URL(string: "http://\(ip)") else { return }
+        DeviceClient.fetchInfo(target: url) { result in
+            guard case .success(let info) = result else {
+                sub.items[1].title = "暂时无法读取版本"
+                sub.items[4].isEnabled = false
+                sub.items[5].isEnabled = false
+                return
+            }
+            let capable = UpgradeSession.valid(info.otaID)
+            sub.items[1].title = "固件版本  " + info.firmware
+            sub.items[4].title = capable ? "固件升级…" : "需要首次有线升级"
+            for action in sub.items.suffix(2) {
+                action.isEnabled = capable
+                action.identifier = NSUserInterfaceItemIdentifier(info.otaID)
+            }
+        }
+    }
+
+    @objc private func deviceAction(_ sender: NSMenuItem) {
+        guard let ip = sender.representedObject as? String else { return }
+        if sender.tag < 4 {
+            if let url = URL(string: "http://\(ip)/logs" + (sender.tag == 3 ? "#files" : "")) {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        guard let id = sender.identifier?.rawValue else { return }
+        do {
+            if let upgrade, upgrade.recent { throw UpgradeSession.inUse }
+            upgrade?.close()
+            upgrade = try UpgradeSession(ip: ip, id: id, manage: sender.tag == 5)
+        } catch {
+            NSAlert(error: error).runModal()
         }
     }
 
