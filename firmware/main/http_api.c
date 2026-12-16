@@ -412,7 +412,7 @@ static esp_err_t sprite_upload_handler(httpd_req_t *req)
     free(body);
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                                   "failed to save sprite");
+                                   err == ESP_ERR_NO_MEM ? "桌宠空间不足，请插入 SD 卡并重启" : "failed to save sprite");
     }
     return send_ok(req);
 }
@@ -478,7 +478,7 @@ static esp_err_t sprite_frames_upload_handler(httpd_req_t *req)
     free(body);
     if (err != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                                   "failed to save sprite frames");
+                                   err == ESP_ERR_NO_MEM ? "桌宠空间不足，请插入 SD 卡并重启" : "failed to save sprite frames");
     }
     return send_ok(req);
 }
