@@ -17,6 +17,16 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--configure-network")
+        {
+            try { FirewallSetup.Configure(); }
+            catch (Exception e)
+            {
+                MessageBox.Show(e.Message, "无法配置设备连接", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Environment.ExitCode = 1;
+            }
+            return;
+        }
         if (args.Length >= 3 && args[0] == "--test-pet")
         {
             Environment.Exit(TestPet(args).GetAwaiter().GetResult());
@@ -31,6 +41,7 @@ static class Program
             MessageBox.Show("Bridge 已在运行，请点击任务栏右侧的 Bridge 图标。", "AI Clock Bridge");
             return;
         }
+        if (!EnsureNetworkAccess()) return;
 
         using var service = new StatusService();
         var usage = new UsageFetcher();
@@ -114,6 +125,44 @@ static class Program
         var context = new TrayAppContext(service, usage, Port);
         usage.StartAutoRefresh();
         Application.Run(context);
+    }
+
+    internal static bool EnsureNetworkAccess()
+    {
+        try
+        {
+            if (FirewallSetup.IsReady()) return true;
+            var connect = new TaskDialogButton("连接设备");
+            var choice = TaskDialog.ShowDialog(new TaskDialogPage
+            {
+                Caption = "AI Clock Bridge",
+                Heading = "允许连接局域网设备",
+                Text = "首次使用需要 Windows 授权。点击“连接设备”，然后在系统提示中选择“是”。\n\n程序只开放本机与局域网设备的通信，不会关闭防火墙。",
+                Buttons = { connect, TaskDialogButton.Cancel },
+            });
+            if (choice != connect) return false;
+            using var helper = Process.Start(new ProcessStartInfo
+            {
+                FileName = Environment.ProcessPath,
+                Arguments = "--configure-network",
+                UseShellExecute = true,
+                Verb = "runas",
+            }) ?? throw new InvalidOperationException("无法启动网络配置。");
+            helper.WaitForExit();
+            if (helper.ExitCode != 0) return false;
+            if (!FirewallSetup.IsReady()) throw new InvalidOperationException("网络配置未生效，请联系电脑管理员。");
+            return true;
+        }
+        catch (Win32Exception e) when (e.NativeErrorCode == 1223)
+        {
+            MessageBox.Show("未获得授权。需要连接设备时，请重新打开 Bridge。", "已取消连接");
+        }
+        catch (Exception e)
+        {
+            MessageBox.Show("无法准备设备连接：" + e.Message, "连接设置失败",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        return false;
     }
 
     static async Task<int> TestPet(string[] args)

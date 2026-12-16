@@ -341,6 +341,7 @@ sealed class TrayAppContext : ApplicationContext
                     return;
                 }
                 if (!interactive || !Current()) return;
+                if (attempt == 0 && !Program.EnsureNetworkAccess()) return;
             }
             if (Current()) Toast("设备尚未连接", $"尚未收到 {target.Host} 的数据请求，请检查 Wi-Fi 和网络权限。");
         }
