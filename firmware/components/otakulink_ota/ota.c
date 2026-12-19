@@ -35,6 +35,7 @@ static const esp_partition_t *target;
 static esp_ota_handle_t writer;
 static int64_t start, last, restart;
 static size_t received, total;
+static atomic_uint acknowledged;
 static mbedtls_sha256_context hash;
 static uint8_t expected[32];
 
@@ -157,6 +158,8 @@ static esp_err_t status(httpd_req_t *req)
     cJSON_AddStringToObject(r, "state", phases[v.phase]);
     cJSON_AddStringToObject(r, "reason", why);
     cJSON_AddNumberToObject(r, "percent", v.percent);
+    cJSON_AddNumberToObject(r, "received", atomic_load(&acknowledged));
+    cJSON_AddBoolToObject(r, "retry_upload", true);
     cJSON_AddStringToObject(r, "partition", esp_ota_get_running_partition()->label);
     client snapshot[4] = {0};
     size_t bytes = sizeof(snapshot);
@@ -177,6 +180,7 @@ static void stop(const char *why)
         esp_ota_abort(writer);
     writer = 0;
     mbedtls_sha256_free(&hash);
+    acknowledged = 0;
     record(FAILED, why);
 }
 
@@ -215,6 +219,7 @@ static bool write_chunk(const uint8_t *p, size_t n, size_t offset, size_t size, 
         start = last = now();
         total = size;
         received = 0;
+        acknowledged = 0;
         memcpy(expected, digest, 32);
         phase(RECEIVING, "");
         mbedtls_sha256_init(&hash);
@@ -235,6 +240,7 @@ static bool write_chunk(const uint8_t *p, size_t n, size_t offset, size_t size, 
         }
     }
     received += n;
+    acknowledged = received;
     last = now();
     taskENTER_CRITICAL(&mux);
     view.percent = received * 100 / total;
@@ -274,11 +280,17 @@ static bool commit_image(void)
 
 static void request(httpd_req_t *req);
 static void expire_pair(void);
+static bool transfer_expired(int64_t t)
+{
+    return ota_busy() && !restart && !trial && (t - last >= 15000 || t - start >= 300000);
+}
+
 static void check_timeout(void)
 {
-    if (ota_busy() && !restart && !trial && (now() - last >= 15000 || now() - start >= 300000))
+    if (transfer_expired(now()))
         stop("transfer timeout");
 }
+
 
 static void worker(void *arg)
 {
@@ -287,7 +299,6 @@ static void worker(void *arg)
         if (xQueueReceive(queue, &req, pdMS_TO_TICKS(100))) {
             request(req);
             httpd_req_async_handler_complete(req);
-            pending = false;
         }
         expire_pair();
         if (restart && now() >= restart)
@@ -299,8 +310,17 @@ static void worker(void *arg)
 static esp_err_t dispatch(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
-    if (req->content_len > CHUNK + 72 || atomic_exchange(&pending, true))
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "busy/size");
+    bool oversized = req->content_len > CHUNK + 72;
+    if (oversized || atomic_exchange(&pending, true)) {
+        cJSON *r = cJSON_CreateObject();
+        httpd_resp_set_status(req, oversized ? "413 Payload Too Large" : "409 Conflict");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        cJSON_AddStringToObject(r, "device_id", id);
+        cJSON_AddStringToObject(r, "code", oversized ? "size" : "busy");
+        cJSON_AddStringToObject(r, "error", oversized ? "请求过大" : "设备忙");
+        send_json(req, r);
+        return ESP_FAIL; // Close without parsing an unread request body as another command.
+    }
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK || !xQueueSend(queue, &copy, 0)) {
         if (copy)
             httpd_req_async_handler_complete(copy);
@@ -366,7 +386,8 @@ void ota_register(httpd_handle_t server)
 static esp_srp_handle_t *srp;
 static int64_t locked, valid_until;
 static unsigned failures;
-static uint8_t nonce[32];
+static uint8_t nonce[32], last_packet[32];
+static bool can_ack;
 static client *owner;
 static uint32_t owner_ip;
 
@@ -525,6 +546,20 @@ static const char *command(uint32_t peer, const char *action, uint8_t *body, siz
     expire_pair();
     if (!strcmp(action, "pair"))
         return pair(body, n, out);
+    // An exact retransmission can recover a lost ACK, never execute a write twice.
+    bool data_packet = !strcmp(action, "upload") && n > 72;
+    uint8_t fingerprint[32];
+    if (data_packet) {
+        if (mbedtls_sha256(body, n, fingerprint, 0)) return "摘要计算失败";
+        if (can_ack && owner && peer == owner_ip && now() < valid_until && ota_busy() &&
+            !mbedtls_ct_memcmp(fingerprint, last_packet, 32)) {
+            // A verified duplicate recovers a lost ACK without a second flash write.
+            last = now();
+            hex(out, "nonce", nonce, 32);
+            cJSON_AddNumberToObject(out, "received", received);
+            return NULL;
+        }
+    }
     if (!strcmp(action, "challenge")) {
         if (ota_busy() || srp || n != 8)
             return "设备忙";
@@ -591,6 +626,11 @@ static const char *command(uint32_t peer, const char *action, uint8_t *body, siz
         } else
             return "命令无效";
     }
+    can_ack = data_packet;
+    if (can_ack) {
+        memcpy(last_packet, fingerprint, sizeof(last_packet));
+        cJSON_AddNumberToObject(out, "received", received);
+    }
     esp_fill_random(nonce, sizeof(nonce));
     valid_until = now() + 30000;
     hex(out, "nonce", nonce, 32);
@@ -602,18 +642,6 @@ static void request(httpd_req_t *req)
     size_t n = req->content_len, at = 0;
     uint8_t *body = heap_caps_malloc(n + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     int64_t since = now();
-    while (body && at < n && now() - since < 15000) {
-        if (ota_busy() && !trial && !restart && (now() - last >= 15000 || now() - start >= 300000))
-            break;
-        int r = httpd_req_recv(req, (char *)body + at, n - at > 4096 ? 4096 : n - at);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT)
-            continue;
-        if (r <= 0)
-            break;
-        at += r;
-    }
-    check_timeout();
-    cJSON *out = cJSON_CreateObject();
     struct sockaddr_storage addr = {0};
     socklen_t len = sizeof(addr);
     uint32_t peer = 0;
@@ -627,10 +655,46 @@ static void request(httpd_req_t *req)
         }
 #endif
     }
+    // Count actual receive progress, not time since the preceding flash write.
+    // Only the active uploader can extend the idle deadline. The total cap stays fixed.
+    const bool uploading = peer && peer == owner_ip && owner && n > 72 &&
+                           !strcmp(req->user_ctx, "upload");
+    int64_t progress = since;
+    while (body && at < n && now() - progress < 15000 && !transfer_expired(now())) {
+        int r = httpd_req_recv(req, (char *)body + at, n - at > 4096 ? 4096 : n - at);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT)
+            continue;
+        if (r <= 0 || transfer_expired(now()))
+            break;
+        at += r;
+        if (uploading && now() < valid_until && ota_busy())
+            last = progress = now();
+    }
+    check_timeout();
+    cJSON *out = cJSON_CreateObject();
+    int64_t read_done = now();
     const char *err = peer && body && at == n ? command(peer, req->user_ctx, body, n, out) : "连接超时";
     free(body);
-    if (err)
+    if (err) {
         cJSON_AddStringToObject(out, "error", err);
+        if (!strcmp(err, "设备忙")) {
+            httpd_resp_set_status(req, "409 Conflict");
+            cJSON_AddStringToObject(out, "code", "busy");
+        } else if (at != n) {
+            httpd_resp_set_hdr(req, "Connection", "close");
+            cJSON_AddStringToObject(out, "code", "transport");
+        }
+    }
     cJSON_AddStringToObject(out, "device_id", id);
-    send_json(req, out);
+    // The worker is serial. Let the next request queue before the peer sees the ACK.
+    int64_t handled = now();
+    pending = false;
+    esp_err_t sent = send_json(req, out);
+    if (at != n)
+        shutdown(httpd_req_to_sockfd(req), SHUT_RDWR);
+    if (!strcmp(req->user_ctx, "upload"))
+        ESP_LOGI(TAG, "upload bytes=%u/%u offset=%u recv=%lldms process=%lldms send=%lldms result=%s",
+                 (unsigned)at, (unsigned)n, (unsigned)received, (long long)(read_done - since),
+                 (long long)(handled - read_done), (long long)(now() - handled),
+                 err ? err : (sent == ESP_OK ? "ok" : "send failed"));
 }

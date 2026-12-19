@@ -55,15 +55,34 @@ async function test(){
   await begin();await send('revoke',second);
   assert((await call('challenge',second)).error);
   console.log('PASS real IDF SRP6a proof, expiry, wrong code lockout, four clients, revoke');
+  await begin();
+  const lostAck=await sign('upload',chunk(f,0));
+  const accepted=await ok('upload',lostAck);
+  await tick(14370);
+  const recovered=await ok('upload',lostAck);
+  assert.equal(recovered.nonce,accepted.nonce);assert.equal(recovered.received,8192);
+  await tick(1380);
+  nonce=recovered.nonce;
+  assert.equal((await send('upload',chunk(f,8192))).received,16384);
+  assert.equal((await tick(15001)).state,'failed');
+  await begin();
+  for(let i=0;i<21;i++){
+    await send('upload',chunk(f,i*8192));await tick(14000);
+  }
+  assert.equal((await tick(6001)).state,'failed');
+  console.log('PASS lost ACK at 14.37s, next block at 15.75s, idle expiry');
   for(const ratio of [.01,.50,.99,1]){
     await begin();
     const end=Math.floor(image.length*ratio);
-    for(let at=0;at<end;at+=32768){
+    for(let at=0;at<end;at+=8192){
       const payload=chunk(f,at).subarray(0,40+end-at);
       const replay=await sign('upload',payload);
       await send('upload',payload);
       if(at===0){
         assert((await call('challenge',clientID)).error);
+        const again=await ok('upload',replay);
+        assert.equal(again.nonce,nonce);assert.equal(again.received,8192);
+        replay[75]^=1;
         assert((await call('upload',replay)).error);
       }
     }
@@ -72,16 +91,16 @@ async function test(){
   }
   await begin();await send('upload',chunk(f,0));assert.equal((await send('cancel',bytes(''))).boots,0);
   await begin();await send('upload',chunk(f,0));await ok('move');
-  const changed=await call('upload',await sign('upload',chunk(f,32768)));
+  const changed=await call('upload',await sign('upload',chunk(f,8192)));
   assert(changed.error && changed.state==='failed' && !changed.boots);
   await begin();await ok('invalid');
-  for(let at=0;at<image.length;at+=32768){
-    if(at+32768>=image.length)assert((await call('upload',await sign('upload',chunk(f,at)))).error);
+  for(let at=0;at<image.length;at+=8192){
+    if(at+8192>=image.length)assert((await call('upload',await sign('upload',chunk(f,at)))).error);
     else await send('upload',chunk(f,at));
   }
   await ok('invalid');
   await begin();
-  for(let at=0;at<image.length;at+=32768)assert.equal((await send('upload',chunk(f,at))).boots,0);
+  for(let at=0;at<image.length;at+=8192)assert.equal((await send('upload',chunk(f,at))).boots,0);
   assert.equal((await send('upload',chunk(f,image.length))).boots,1);
   console.log('PASS replay, competing challenge, interruption, verification failure, cancel, commit');
 }

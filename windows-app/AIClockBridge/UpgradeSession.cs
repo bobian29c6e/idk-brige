@@ -9,7 +9,7 @@ sealed class UpgradeSession : IDisposable
 {
     static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
         { MaxResponseContentBufferSize = 16384 };
-    static readonly byte[] Failed = JsonSerializer.SerializeToUtf8Bytes(new { error = "设备没有响应或地址已改变" });
+    static readonly byte[] Failed = JsonSerializer.SerializeToUtf8Bytes(new { code = "transport", error = "设备没有响应或地址已改变" });
     readonly MiniHttpServer _server;
     readonly string _id;
     readonly object _gate = new();
@@ -73,7 +73,8 @@ sealed class UpgradeSession : IDisposable
                 $"http://{host}/api/ota/{action}");
             if (action != "status") req.Content = new ByteArrayContent(body);
             using var response = Http.Send(req, timeout.Token);
-            var data = response.EnsureSuccessStatusCode().Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            if ((int)response.StatusCode is not (200 or 409 or 413)) return null;
+            var data = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
             using var doc = JsonDocument.Parse(data);
             return doc.RootElement.GetProperty("device_id").GetString() == _id ? data : null;
         }

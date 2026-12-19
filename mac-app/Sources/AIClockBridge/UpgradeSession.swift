@@ -10,6 +10,7 @@ final class UpgradeSession: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
     }
     private let id: String
     private var ip: String
+    private var canReplay = false
     private var server: HTTPServer!
     private let lock = NSLock()
     private var last = Date.distantPast
@@ -18,7 +19,7 @@ final class UpgradeSession: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
         defer { lock.unlock() }
         return Date().timeIntervalSince(last) < 35
     }
-    private static let failed = Data(#"{"error":"设备没有响应或地址已改变"}"#.utf8)
+    private static let failed = Data(#"{"code":"transport","error":"设备没有响应或地址已改变"}"#.utf8)
 
     init(ip: String, id: String, manage: Bool) throws {
         guard IPv4Address(ip) != nil, Self.valid(id),
@@ -72,16 +73,49 @@ final class UpgradeSession: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
         completionHandler(nil)
     }
 
+    static func pacedBody(_ data: Data) -> InputStream? {
+        var reader: Unmanaged<CFReadStream>?
+        var writer: Unmanaged<CFWriteStream>?
+        CFStreamCreateBoundPair(nil, &reader, &writer, 1024)
+        guard let input = reader?.takeRetainedValue(), let sink = writer?.takeRetainedValue() else { return nil }
+        let pump = DispatchWorkItem {
+            let output = sink as OutputStream
+            output.open()
+            defer { output.close() }
+            data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                guard let start = bytes.bindMemory(to: UInt8.self).baseAddress else { return }
+                var offset = 0
+                while offset < data.count {
+                    let n = output.write(start + offset, maxLength: min(1024, data.count - offset))
+                    guard n > 0 else { return }
+                    offset += n
+                    if offset < data.count { Thread.sleep(forTimeInterval: 0.030) }
+                }
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async(execute: pump)
+        return input as InputStream
+    }
+
     private func send(_ host: String, _ action: String, _ data: Data) -> Data? {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
-        config.timeoutIntervalForResource = action == "status" ? 3 : 15
+        // Leave the board time to accept an identical packet inside its 15s idle window.
+        // Never replay the final boot switch or shorten the timeout on legacy firmware.
+        let replayable = canReplay && action == "upload" && data.count > 72
+        config.timeoutIntervalForResource = action == "status" ? 3 : (replayable ? 12 : 15)
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         var req = URLRequest(url: URL(string: "http://\(host)/api/ota/\(action)")!)
         if action != "status" {
             req.httpMethod = "POST"
-            req.httpBody = data
+            if action == "upload", data.count > 1024 {
+                guard let stream = Self.pacedBody(data) else { return nil }
+                req.httpBodyStream = stream
+                req.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
+            } else {
+                req.httpBody = data
+            }
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         }
         final class Reply: @unchecked Sendable { var value: Data? }
@@ -89,11 +123,18 @@ final class UpgradeSession: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
         let done = DispatchSemaphore(value: 0)
         session.dataTask(with: req) { body, response, _ in
             defer { done.signal() }
-            if (response as? HTTPURLResponse)?.statusCode == 200, let body,
-               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-               obj["device_id"] as? String == self.id { result.value = body }
+            if let status = (response as? HTTPURLResponse)?.statusCode, [200, 409, 413].contains(status), let body,
+               var obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               obj["device_id"] as? String == self.id {
+                if action == "status" {
+                    self.canReplay = obj["retry_upload"] as? Bool == true
+                    obj["bridge_block_size"] = 32768
+                    result.value = try? JSONSerialization.data(withJSONObject: obj)
+                } else { result.value = body }
+            }
         }.resume()
         done.wait()
+        req.httpBodyStream?.close()
         return result.value
     }
 

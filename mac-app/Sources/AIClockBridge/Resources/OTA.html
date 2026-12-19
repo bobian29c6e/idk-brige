@@ -104,10 +104,10 @@ async function authenticate(key,nonce,action,payload){
   const tag=await crypto.subtle.sign('HMAC',secret,concat(raw(nonce),bytes(action),payload));
   return concat(new Uint8Array(tag),payload);
 }
-function chunk(f,at){
+function chunk(f,at,blockSize=8192){
   const buf=new DataView(new ArrayBuffer(8));
   buf.setUint32(0,at,true);buf.setUint32(4,f.image.length,true);
-  return concat(new Uint8Array(buf.buffer),f.digest,f.image.slice(at,at+32768));
+  return concat(new Uint8Array(buf.buffer),f.digest,f.image.slice(at,at+blockSize));
 }
 // UI
 const $=s=>document.querySelector(s);
@@ -115,11 +115,18 @@ const [id,ip,mode]=location.hash.slice(1).split(',');
 const show=s=>$('output').textContent=s;
 let device,firmware,key,nonce,stop=false,busy=false;
 async function call(path,body=new Uint8Array()){
-  const r=await fetch('./'+path,{method:'POST',body,cache:'no-store',redirect:'error'});
-  if(!r.ok)throw Error('连接中断，请重新打开升级页');
-  const data=await r.json();
-  if(data.error)throw Error(data.error);
-  if(path!=='key' && data.device_id!==id)throw Error('设备已改变，操作已停止');
+  let data;
+  try{
+    const r=await fetch('./'+path,{method:'POST',body,cache:'no-store',redirect:'error'});
+    if(!r.ok)throw Error();
+    data=await r.json();
+  }catch{throw Object.assign(Error('连接中断，请检查设备'),{code:'transport'})}
+  if(path!=='key' && data.device_id!==id && !(data.error && data.code==='transport' && !data.device_id))
+    throw Error('设备已改变，操作已停止');
+  if(data.error){
+    const code=data.code || ({'连接超时':'transport','设备忙':'busy'})[data.error];
+    throw Object.assign(Error(data.error),{code});
+  }
   return data;
 }
 const keyID=async()=> (await sha(key)).slice(0,8);
@@ -167,28 +174,101 @@ async function signed(action,payload){
   const r=await call(action,await authenticate(key,nonce,action,payload));
   nonce=r.nonce;
 }
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function checkTransfer(end){
+  if(stop)throw Error('操作已取消');
+  if(Date.now()>=end)throw Error('传输超过五分钟');
+}
+async function transfer(f,restarting){
+  const end=Date.now()+300000;
+  const fast=device.retry_upload && device.bridge_block_size===32768;
+  let blockSize=fast && !restarting?16384:8192;
+  let quick=0;
+  let delay=fast?15:80;
+  await challenge();
+  for(let at=0;at<f.image.length;){
+    const next=Math.min(at+blockSize,f.image.length);
+    // Retry exactly the same authenticated packet until its ACK advances the nonce.
+    const packet=await authenticate(key,nonce,'upload',chunk(f,at,blockSize));
+    const packetStart=Date.now();
+    for(let tries=0;;tries++){
+      await wait(tries? Math.min(2000,(fast?600:250)*2**(tries-1)) :delay);
+      checkTransfer(end);
+      const started=Date.now();
+      try{
+        const r=await call('upload',packet);
+        if(!r.nonce || (device.retry_upload && r.received!==next))throw Error('设备确认的进度不匹配');
+        nonce=r.nonce;
+        const elapsed=Date.now()-started;
+        // Only resize after the board acknowledges the exact signed range.
+        if(fast){
+          quick=!tries && elapsed<2100 ? quick+1 : 0;
+          if(tries || elapsed>4000)blockSize=Math.max(8192,blockSize/2);
+          else if(quick>=3){blockSize=Math.min(32768,blockSize*2);quick=0}
+        }else delay=elapsed>800?Math.min(250,delay+40):Math.max(20,delay-10);
+        break;
+      }catch(e){
+        if(!['busy','transport'].includes(e.code))throw e;
+        // A slow body can still be in the ESP worker after the local request
+        // ends. Do not spend every retry on immediate connection resets.
+        const limit=fast?6:3;
+        if(tries>=limit || (fast && Date.now()-packetStart>=27000))throw e;
+        show('正在核对设备进度，重试 '+(tries+1)+'/'+limit);
+        if(e.code==='busy' && !fast)continue;
+        let s;
+        try{s=await call('status')}catch(statusError){
+          if(fast && statusError.code==='transport' && Date.now()-packetStart<24000)continue;
+          throw statusError;
+        }
+        if(!device.retry_upload || !s.retry_upload || s.state==='failed')throw e;
+        if(s.version!==device.version || ![at,next].includes(s.received))
+          throw Error('设备状态已变化，已停止升级');
+      }
+    }
+    at=next;
+    const percent=Math.floor(next*100/f.image.length);
+    $('progress').value=percent;show('正在写入备用固件分区  '+percent+'%');
+  }
+  checkTransfer(end);
+}
 async function upgrade(){
   if(!key)await pair();
   const f=firmware;
-  await challenge();
   $('#cancel').disabled=false;
-  const end=Date.now()+300000;
   try{
-    for(let at=0;at<f.image.length;at+=32768){
-      if(stop || Date.now()>end)throw Error(stop?'操作已取消':'传输超过五分钟');
-      await signed('upload',chunk(f,at));
-      const percent=Math.floor(Math.min(at+32768,f.image.length)*100/f.image.length);
-      $('progress').value=percent;show('正在写入备用固件分区  '+percent+'%');
+    for(let pass=0;;pass++){
+      nonce=null;
+      try{await transfer(f,pass>0);break}
+      catch(e){
+        if(nonce)try{await signed('cancel',new Uint8Array())}catch{}
+        if(stop)throw Error('操作已取消');
+        if(pass || !['busy','transport'].includes(e.code))throw e;
+        // Older boards cannot replay ACKs. Wait for abort/expiry before restarting.
+        show('正在等待设备恢复，准备重新传输（仅重试一次）');
+        for(let i=0;;i++){
+          if(i===18)throw e;
+          await wait(1000);
+          if(stop)throw Error('操作已取消');
+          let s;
+          try{s=await call('status')}catch(err){if(err.code==='transport')continue;throw err}
+          if(s.version!==device.version)throw Error('设备版本已改变');
+          if(['idle','failed','success','rollback'].includes(s.state))break;
+        }
+        $('progress').value=0;
+      }
     }
-    if(stop)throw Error('操作已取消');
-  }catch(e){
-    try{await signed('cancel',new Uint8Array())}catch{}
-    throw e;
   }finally{$('#cancel').disabled=true}
   show('正在切换固件，等待设备重启并自检…');
   firmware=null;
   // A lost final ACK can mean the device already restarted.
-  try{await signed('upload',chunk(f,f.image.length))}catch{}
+  for(let tries=0;;tries++){
+    try{await signed('upload',chunk(f,f.image.length));break}
+    catch(e){
+      if(e.code==='transport')break; // Never repeat an uncertain boot switch.
+      if(e.code!=='busy' || tries>=3)throw e;
+      await wait(250*2**tries);
+    }
+  }
   for(let i=0;i<40;i++){
     await new Promise(resolve=>setTimeout(resolve,1500));
     let s;
