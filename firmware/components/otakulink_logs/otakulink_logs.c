@@ -11,7 +11,7 @@
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
+#include "freertos/message_buffer.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "cJSON.h"
@@ -32,7 +32,9 @@
 #define LOG_SUBDIR "/otakulink-logs"
 #define LOG_DIR "/sdcard" LOG_SUBDIR
 #define LINE_SIZE 512
-#define QUEUE_LINES 64
+// Keep room for 64 maximum-length messages, including FreeRTOS length
+// prefixes and the unused byte. Wi-Fi also emits many tiny fragments.
+#define QUEUE_BYTES (64 * (LINE_SIZE + sizeof(size_t)) + 1)
 #define RECENT_SIZE (16 * 1024)
 #define FILE_LIMIT (1024 * 1024)
 #define TOTAL_LIMIT LOG_TOTAL_LIMIT
@@ -42,8 +44,8 @@
 static const char *TAG = "OTAKULINK_LOGS";
 typedef struct { char text[LINE_SIZE]; } log_line_t;
 typedef struct { char name[64]; size_t size; time_t modified; } log_file_t;
-static QueueHandle_t s_queue;
-static StaticQueue_t s_queue_control;
+static MessageBufferHandle_t s_queue;
+static StaticMessageBuffer_t s_queue_control;
 // Serialize download reservations with deletion. Never hold across a directory scan.
 static SemaphoreHandle_t s_lock;
 // Protect only in-memory status and the recent ring, never SD I/O.
@@ -56,7 +58,7 @@ static TaskHandle_t s_task;
 static vprintf_like_t s_console = vprintf;
 static char *s_recent;
 static size_t s_recent_size;
-static uint32_t s_dropped;
+static uint32_t s_queue_full, s_capture_busy;
 static bool s_mounted, s_writable;
 static char s_error[128] = "starting";
 static char s_current[64], s_download[64], s_deleting[64];
@@ -65,6 +67,21 @@ static size_t s_file_size;
 static uint32_t s_boot, s_sequence;
 static int s_day = -1;
 static uint64_t s_card_bytes;
+
+static uint32_t dropped_lines(void)
+{
+    return __atomic_load_n(&s_queue_full, __ATOMIC_RELAXED) +
+           __atomic_load_n(&s_capture_busy, __ATOMIC_RELAXED);
+}
+
+// FreeRTOS message buffers require one sender at a time. Every producer
+// holds s_capture_lock, including the periodic health record.
+static void enqueue_locked(const char *text)
+{
+    size_t bytes = strlen(text) + 1;
+    if (xMessageBufferSend(s_queue, text, bytes, 0) != bytes)
+        __atomic_fetch_add(&s_queue_full, 1, __ATOMIC_RELAXED);
+}
 
 // The print hook never touches the card or waits for the writer.
 static int capture_log(const char *format, va_list args)
@@ -78,11 +95,10 @@ static int capture_log(const char *format, va_list args)
             strcasestr(s_capture.text, "api_key") || strcasestr(s_capture.text, "access_token") ||
             strcasestr(s_capture.text, "refresh_token") || strstr(s_capture.text, "密码"))
             strlcpy(s_capture.text, "[credential-bearing log omitted]\n", sizeof(s_capture.text));
-        if (xQueueSend(s_queue, &s_capture, 0) != pdTRUE)
-            __atomic_fetch_add(&s_dropped, 1, __ATOMIC_RELAXED);
+        enqueue_locked(s_capture.text);
         xSemaphoreGive(s_capture_lock);
     } else if (xTaskGetCurrentTaskHandle() != s_task) {
-        __atomic_fetch_add(&s_dropped, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_capture_busy, 1, __ATOMIC_RELAXED);
     }
     va_end(copy);
     return result;
@@ -253,7 +269,7 @@ static void writer_task(void *unused)
     log_line_t line;
     int64_t flushed = 0, pruned = 0, health = 0;
     for (;;) {
-        bool received = xQueueReceive(s_queue, &line, pdMS_TO_TICKS(500)) == pdTRUE;
+        bool received = xMessageBufferReceive(s_queue, line.text, sizeof(line.text), pdMS_TO_TICKS(500)) != 0;
         int64_t uptime = esp_timer_get_time() / 1000;
         time_t now = time(NULL);
         if (received) {
@@ -301,8 +317,10 @@ static void writer_task(void *unused)
         if (uptime - health >= 60000) {
             // Queue a periodic record even if the application is otherwise silent.
             snprintf(line.text, sizeof(line.text), "logger alive uptime_ms=%lld dropped=%lu reset_reason=%d\n",
-                     uptime, (unsigned long)__atomic_load_n(&s_dropped, __ATOMIC_RELAXED), esp_reset_reason());
-            xQueueSend(s_queue, &line, 0);
+                     uptime, (unsigned long)dropped_lines(), esp_reset_reason());
+            xSemaphoreTake(s_capture_lock, portMAX_DELAY);
+            enqueue_locked(line.text);
+            xSemaphoreGive(s_capture_lock);
             health = uptime;
         }
     }
@@ -312,12 +330,13 @@ esp_err_t otakulink_logs_init(void)
 {
     s_boot = esp_random();
     s_recent = heap_caps_malloc(RECENT_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    uint8_t *storage = heap_caps_malloc(QUEUE_LINES * sizeof(log_line_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *storage = heap_caps_malloc(QUEUE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_lock = xSemaphoreCreateMutex();
     s_view = xSemaphoreCreateMutex();
     s_capture_lock = xSemaphoreCreateMutex();
     if (!s_recent || !storage || !s_lock || !s_view || !s_capture_lock) return ESP_ERR_NO_MEM;
-    s_queue = xQueueCreateStatic(QUEUE_LINES, sizeof(log_line_t), storage, &s_queue_control);
+    s_queue = xMessageBufferCreateStatic(QUEUE_BYTES, storage, &s_queue_control);
+    if (!s_queue) return ESP_ERR_NO_MEM;
     esp_err_t err = mount_sd();
     s_writable = err == ESP_OK;
     snprintf(s_error, sizeof(s_error), "%s", esp_err_to_name(err));
@@ -370,7 +389,11 @@ static esp_err_t logs_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "limit_bytes", TOTAL_LIMIT);
     cJSON_AddNumberToObject(root, "keep_days", 7);
     cJSON_AddBoolToObject(root, "clock_synced", time(NULL) >= VALID_TIME);
-    cJSON_AddNumberToObject(root, "dropped_lines", __atomic_load_n(&s_dropped, __ATOMIC_RELAXED));
+    uint32_t full = __atomic_load_n(&s_queue_full, __ATOMIC_RELAXED);
+    uint32_t busy = __atomic_load_n(&s_capture_busy, __ATOMIC_RELAXED);
+    cJSON_AddNumberToObject(root, "dropped_lines", full + busy);
+    cJSON_AddNumberToObject(root, "queue_full", full);
+    cJSON_AddNumberToObject(root, "capture_busy", busy);
     cJSON *array = cJSON_AddArrayToObject(root, "files");
     for (size_t i = 0; i < count; ++i) {
         cJSON *item = cJSON_CreateObject();

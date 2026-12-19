@@ -97,6 +97,15 @@ static int httpd_resp_send(httpd_req_t *req, const char *body, int size) {
 #define portMAX_DELAY 99999
 #define LOG_DIR "/stub/never-accessed"
 static int s_lock, lock_depth;
+static uint32_t s_queue_full, s_capture_busy;
+static int s_queue;
+static size_t occupied;
+static size_t xMessageBufferSend(int queue, const char *text, size_t bytes, int wait) {
+    assert(queue == s_queue && wait == 0 && bytes == strlen(text) + 1);
+    if (occupied + bytes + sizeof(size_t) >= QUEUE_BYTES) return 0;
+    occupied += bytes + sizeof(size_t);
+    return bytes;
+}
 static bool s_mounted = true;
 static char s_download[64], s_deleting[64];
 // A directory scan must obtain metadata in one pass, including on a full card.
@@ -206,6 +215,24 @@ static void check_ssid(void) {
     puts("PASS SSID: all 32 bytes reach driver, short/open SSID works, invalid input never reaches driver");
 }
 static void check_logs(void) {
+    // Stall the consumer for a whole Wi-Fi startup burst.
+    for (int i = 0; i < 64; ++i) {
+        enqueue_locked("I (2507) wifi:");
+        enqueue_locked("Init static rx buffer num: 16");
+        enqueue_locked("\n");
+    }
+    assert(dropped_lines() == 0 && occupied < QUEUE_BYTES / 4);
+    occupied = 0;
+    char longest[LINE_SIZE];
+    memset(longest, 'a', sizeof(longest) - 1);
+    longest[LINE_SIZE - 1] = 0;
+    for (int i = 0; i < 64; ++i) enqueue_locked(longest);
+    assert(dropped_lines() == 0);
+    enqueue_locked("overflow");
+    assert(s_queue_full == 1 && dropped_lines() == 1);
+    ++s_capture_busy;
+    assert(dropped_lines() == 2);
+    puts("PASS log buffer: 192 fragments, 64 full messages, overflow and busy counters");
     httpd_req_t req = {0};
     log_file_t files[MAX_FILES];
     size_t count;
@@ -251,8 +278,13 @@ def main():
     root = args.source_root
     sdk = Path(os.environ.get("IDF_PATH", str(Path.home() / "esp/esp-idf")))
     http = root / "main/http_api.c"
-    pieces = [STUBS]
+    logs = root / "components/otakulink_logs/otakulink_logs.c"
+    pieces = [line for line in logs.read_text().splitlines()
+              if line.startswith(("#define LINE_SIZE ", "#define QUEUE_BYTES "))]
+    pieces.append(STUBS)
     for path, signature in [
+        (logs, "static uint32_t dropped_lines("),
+        (logs, "static void enqueue_locked("),
         (sdk / "components/esp_http_server/src/httpd_parse.c", "esp_err_t httpd_query_key_value("),
         (http, "static esp_err_t read_form_body("),
         (http, "static esp_err_t form_value("),
