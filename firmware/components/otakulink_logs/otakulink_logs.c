@@ -83,13 +83,22 @@ static void enqueue_locked(const char *text)
         __atomic_fetch_add(&s_queue_full, 1, __ATOMIC_RELAXED);
 }
 
-// The print hook never touches the card or waits for the writer.
+// Only wait for another formatter, never for SD I/O or free queue space.
+// Allow a full scheduler tick even if the current tick is about to end.
+static bool take_capture_lock(void)
+{
+    if (xSemaphoreTake(s_capture_lock, 0) == pdTRUE) return true;
+    if (xTaskGetSchedulerState() != taskSCHEDULER_RUNNING ||
+        xSemaphoreGetMutexHolder(s_capture_lock) == xTaskGetCurrentTaskHandle()) return false;
+    return xSemaphoreTake(s_capture_lock, 2) == pdTRUE;
+}
+
 static int capture_log(const char *format, va_list args)
 {
     va_list copy;
     va_copy(copy, args);
     int result = s_console(format, args);
-    if (xTaskGetCurrentTaskHandle() != s_task && xSemaphoreTake(s_capture_lock, 0) == pdTRUE) {
+    if (xTaskGetCurrentTaskHandle() != s_task && take_capture_lock()) {
         vsnprintf(s_capture.text, sizeof(s_capture.text), format, copy);
         if (strcasestr(s_capture.text, "password") || strcasestr(s_capture.text, "authorization") ||
             strcasestr(s_capture.text, "api_key") || strcasestr(s_capture.text, "access_token") ||
@@ -246,6 +255,8 @@ static esp_err_t mount_sd(void)
     s_mounted = true;
     s_card_bytes = (uint64_t)card->csd.capacity * card->csd.sector_size;
     ESP_LOGI(TAG, "SD mounted capacity=%llu bytes name=%.5s", s_card_bytes, card->cid.name);
+    // Separate card initialization from the first FAT metadata write.
+    vTaskDelay(pdMS_TO_TICKS(150));
     if (mkdir(LOG_DIR, 0755) != 0 && errno != EEXIST) return ESP_FAIL;
     char path[96], expected[64], actual[64] = {0};
     snprintf(path, sizeof(path), LOG_DIR "/probe-%08lx.tmp", (unsigned long)s_boot);

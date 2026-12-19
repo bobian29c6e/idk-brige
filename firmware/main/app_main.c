@@ -15,6 +15,7 @@ static const char *TAG = "OTAKULINK_APP";
 void app_main(void)
 {
     ota_boot();
+    ESP_ERROR_CHECK(otakulink_display_prepare_boot());
     esp_err_t log_err = otakulink_logs_init();
     if (log_err != ESP_OK) ESP_LOGW(TAG, "日志初始化失败: %s", esp_err_to_name(log_err));
     esp_err_t err = nvs_flash_init();

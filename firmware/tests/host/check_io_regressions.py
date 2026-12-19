@@ -135,7 +135,18 @@ static int f_closedir(FF_DIR *dir) { (void)dir; dir_closed++; return FR_OK; }
 static int finished, close_calls, seek_calls, fail_at;
 static long file_length;
 static size_t bytes_sent;
+#define taskSCHEDULER_RUNNING 1
+static int s_capture_lock = 1, owner, running = 1, timed_waits, available;
+#define xTaskGetSchedulerState() running
+#define xSemaphoreGetMutexHolder(lock) owner
+#define xTaskGetCurrentTaskHandle() 42
 static int xSemaphoreTake(int lock, int wait) {
+    if (lock == s_capture_lock) {
+        if (!wait) return !owner;
+        assert(wait == 2);
+        timed_waits++;
+        return available;
+    }
     (void)lock; (void)wait; assert(lock_depth == 0); lock_depth++; return pdTRUE;
 }
 static void xSemaphoreGive(int lock) { (void)lock; assert(lock_depth == 1); lock_depth--; }
@@ -215,6 +226,18 @@ static void check_ssid(void) {
     puts("PASS SSID: all 32 bytes reach driver, short/open SSID works, invalid input never reaches driver");
 }
 static void check_logs(void) {
+    assert(take_capture_lock() && timed_waits == 0);
+    owner = 42;
+    assert(!take_capture_lock() && timed_waits == 0);
+    owner = 17;
+    running = 0;
+    assert(!take_capture_lock() && timed_waits == 0);
+    running = 1;
+    available = 1;
+    assert(take_capture_lock() && timed_waits == 1);
+    available = 0;
+    assert(!take_capture_lock() && timed_waits == 2);
+    puts("PASS capture: uncontended, recursive, scheduler suspended, temporary contention, timeout");
     // Stall the consumer for a whole Wi-Fi startup burst.
     for (int i = 0; i < 64; ++i) {
         enqueue_locked("I (2507) wifi:");
@@ -285,6 +308,7 @@ def main():
     for path, signature in [
         (logs, "static uint32_t dropped_lines("),
         (logs, "static void enqueue_locked("),
+        (logs, "static bool take_capture_lock("),
         (sdk / "components/esp_http_server/src/httpd_parse.c", "esp_err_t httpd_query_key_value("),
         (http, "static esp_err_t read_form_body("),
         (http, "static esp_err_t form_value("),

@@ -728,6 +728,13 @@ static void scene_task(void *argument)
     }
 }
 
+// Keep the backlight off while the SD card mounts and verifies its first write.
+esp_err_t otakulink_display_prepare_boot(void)
+{
+    ESP_RETURN_ON_ERROR(gpio_set_level(LCD_BACKLIGHT, 0), TAG, "预置背光失败");
+    return gpio_set_direction(LCD_BACKLIGHT, GPIO_MODE_OUTPUT);
+}
+
 esp_err_t otakulink_display_init(void)
 {
     gpio_config_t outputs = {
