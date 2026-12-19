@@ -15,7 +15,8 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "cJSON.h"
-#include <dirent.h>
+#include "ff.h"
+#include "diskio_sdmmc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -28,7 +29,8 @@
 #include <unistd.h>
 #include <utime.h>
 
-#define LOG_DIR "/sdcard/otakulink-logs"
+#define LOG_SUBDIR "/otakulink-logs"
+#define LOG_DIR "/sdcard" LOG_SUBDIR
 #define LINE_SIZE 512
 #define QUEUE_LINES 64
 #define RECENT_SIZE (16 * 1024)
@@ -42,7 +44,12 @@ typedef struct { char text[LINE_SIZE]; } log_line_t;
 typedef struct { char name[64]; size_t size; time_t modified; } log_file_t;
 static QueueHandle_t s_queue;
 static StaticQueue_t s_queue_control;
+// Serialize download reservations with deletion. Never hold across a directory scan.
 static SemaphoreHandle_t s_lock;
+// Protect only in-memory status and the recent ring, never SD I/O.
+static SemaphoreHandle_t s_view;
+static char s_directory[40];
+static uint32_t s_prune_ms;
 static SemaphoreHandle_t s_capture_lock;
 static log_line_t s_capture;
 static TaskHandle_t s_task;
@@ -52,7 +59,7 @@ static size_t s_recent_size;
 static uint32_t s_dropped;
 static bool s_mounted, s_writable;
 static char s_error[128] = "starting";
-static char s_current[64], s_download[64];
+static char s_current[64], s_download[64], s_deleting[64];
 static FILE *s_file;
 static size_t s_file_size;
 static uint32_t s_boot, s_sequence;
@@ -88,31 +95,38 @@ static int compare_files(const void *a, const void *b)
     return strcmp(fa->name, fb->name);
 }
 
-static size_t list_files(log_file_t *files, size_t capacity)
+// FatFs already supplies size and local timestamp in each directory entry.
+// VFS readdir + stat(name) searches the directory again for every file.
+static bool list_files(log_file_t *files, size_t *count)
 {
-    DIR *dir = opendir(LOG_DIR);
-    if (!dir) return 0;
-    struct dirent *entry;
-    size_t count = 0;
-    while ((entry = readdir(dir)) != NULL && count < capacity) {
-        if (!log_safe_name(entry->d_name)) continue;
-        char path[128];
-        snprintf(path, sizeof(path), LOG_DIR "/%.63s", entry->d_name);
-        struct stat st;
-        if (stat(path, &st) || !S_ISREG(st.st_mode)) continue;
-        strlcpy(files[count].name, entry->d_name, sizeof(files[count].name));
-        files[count].size = st.st_size;
-        files[count++].modified = st.st_mtime;
+    FF_DIR dir;
+    if (f_opendir(&dir, s_directory) != FR_OK) return false;
+    FILINFO entry;
+    FRESULT result = FR_OK;
+    *count = 0;
+    while (*count < MAX_FILES && (result = f_readdir(&dir, &entry)) == FR_OK && entry.fname[0]) {
+        if ((entry.fattrib & AM_DIR) || !log_safe_name(entry.fname)) continue;
+        struct tm local = {
+            .tm_year = (entry.fdate >> 9) + 80, .tm_mon = ((entry.fdate >> 5) & 15) - 1,
+            .tm_mday = entry.fdate & 31, .tm_hour = entry.ftime >> 11,
+            .tm_min = (entry.ftime >> 5) & 63, .tm_sec = (entry.ftime & 31) * 2, .tm_isdst = -1,
+        };
+        log_file_t *file = &files[(*count)++];
+        strlcpy(file->name, entry.fname, sizeof(file->name));
+        file->size = entry.fsize;
+        file->modified = mktime(&local);
     }
-    closedir(dir);
-    qsort(files, count, sizeof(*files), compare_files);
-    return count;
+    if (f_closedir(&dir) != FR_OK || result != FR_OK) return false;
+    qsort(files, *count, sizeof(*files), compare_files);
+    return true;
 }
 
 static void fail_storage(const char *operation)
 {
+    xSemaphoreTake(s_view, portMAX_DELAY);
     snprintf(s_error, sizeof(s_error), "%s failed (errno=%d); restart after checking SD card", operation, errno);
     s_writable = false;
+    xSemaphoreGive(s_view);
     if (s_file) { fclose(s_file); s_file = NULL; }
     ESP_LOGE(TAG, "%s", s_error);
 }
@@ -122,7 +136,10 @@ static bool prune_files(size_t reserve)
 {
     log_file_t *files = calloc(MAX_FILES, sizeof(*files));
     if (!files) return false;
-    size_t count = list_files(files, MAX_FILES), total = 0, remaining = count;
+    int64_t start = esp_timer_get_time();
+    size_t count;
+    if (!list_files(files, &count)) { free(files); return false; }
+    size_t total = 0, remaining = count;
     time_t now = time(NULL);
     for (size_t i = 0; i < count; ++i) total += files[i].size;
     for (size_t i = 0; i < count; ++i) {
@@ -134,11 +151,25 @@ static bool prune_files(size_t reserve)
             utime(path, &times);
             files[i].modified = now;
         }
-        bool protected_file = !strcmp(files[i].name, s_current) || !strcmp(files[i].name, s_download);
+        bool protected_file = !strcmp(files[i].name, s_current);
         if (!log_should_remove(now, files[i].modified, total, reserve, remaining, protected_file)) continue;
-        if (unlink(path) == 0) { total -= files[i].size; --remaining; }
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (!strcmp(files[i].name, s_download)) {
+            xSemaphoreGive(s_lock);
+            continue;
+        }
+        strlcpy(s_deleting, files[i].name, sizeof(s_deleting));
+        xSemaphoreGive(s_lock);
+        if (unlink(path) == 0) {
+            total -= files[i].size;
+            --remaining;
+        }
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_deleting[0] = '\0';
+        xSemaphoreGive(s_lock);
     }
     free(files);
+    __atomic_store_n(&s_prune_ms, (esp_timer_get_time() - start) / 1000, __ATOMIC_RELAXED);
     return total + reserve <= TOTAL_LIMIT && remaining < MAX_FILES - 1;
 }
 
@@ -147,7 +178,9 @@ static bool open_log(time_t now)
     int day = now >= VALID_TIME ? (int)(now / 86400) : 0;
     if (s_file && s_day == day && s_file_size + LINE_SIZE + 64 <= FILE_LIMIT) return true;
     if (s_file) { fclose(s_file); s_file = NULL; }
+    xSemaphoreTake(s_view, portMAX_DELAY);
     s_current[0] = '\0';
+    xSemaphoreGive(s_view);
     if (!prune_files(FILE_LIMIT)) { fail_storage("retention/space limit"); return false; }
     char date[16] = "00000000", path[128];
     if (now >= VALID_TIME) {
@@ -155,11 +188,15 @@ static bool open_log(time_t now)
         gmtime_r(&now, &utc);
         strftime(date, sizeof(date), "%Y%m%d", &utc);
     }
-    snprintf(s_current, sizeof(s_current), "log-%s-%08lx-%04lu.txt", date,
+    char name[64];
+    snprintf(name, sizeof(name), "log-%s-%08lx-%04lu.txt", date,
              (unsigned long)s_boot, (unsigned long)s_sequence++);
-    snprintf(path, sizeof(path), LOG_DIR "/%s", s_current);
+    snprintf(path, sizeof(path), LOG_DIR "/%s", name);
     s_file = fopen(path, "a");
     if (!s_file) { fail_storage("open"); return false; }
+    xSemaphoreTake(s_view, portMAX_DELAY);
+    strlcpy(s_current, name, sizeof(s_current));
+    xSemaphoreGive(s_view);
     s_file_size = ftell(s_file);
     s_day = day;
     return true;
@@ -189,6 +226,7 @@ static esp_err_t mount_sd(void)
     ESP_LOGI(TAG, "SD probe MOSI=11 MISO=13 CLK=12 CS=10 clock=1MHz (no format)");
     err = esp_vfs_fat_sdspi_mount("/sdcard", &host, &slot, &config, &card);
     if (err != ESP_OK) { spi_bus_free(SPI2_HOST); return err; }
+    snprintf(s_directory, sizeof(s_directory), "%u:" LOG_SUBDIR, (unsigned)ff_diskio_get_pdrv_card(card));
     s_mounted = true;
     s_card_bytes = (uint64_t)card->csd.capacity * card->csd.sector_size;
     ESP_LOGI(TAG, "SD mounted capacity=%llu bytes name=%.5s", s_card_bytes, card->cid.name);
@@ -218,7 +256,6 @@ static void writer_task(void *unused)
         bool received = xQueueReceive(s_queue, &line, pdMS_TO_TICKS(500)) == pdTRUE;
         int64_t uptime = esp_timer_get_time() / 1000;
         time_t now = time(NULL);
-        xSemaphoreTake(s_lock, portMAX_DELAY);
         if (received) {
             char record[LINE_SIZE + 64], stamp[32];
             if (now >= VALID_TIME) {
@@ -239,6 +276,7 @@ static void writer_task(void *unused)
             int n = snprintf(record, sizeof(record), "%s %s%s", stamp, line.text,
                              dst > line.text && dst[-1] == '\n' ? "" : "\n");
             size_t length = (size_t)n;
+            xSemaphoreTake(s_view, portMAX_DELAY);
             if (s_recent_size + length > RECENT_SIZE) {
                 size_t remove = s_recent_size + length - RECENT_SIZE;
                 memmove(s_recent, s_recent + remove, s_recent_size - remove);
@@ -246,6 +284,7 @@ static void writer_task(void *unused)
             }
             memcpy(s_recent + s_recent_size, record, length);
             s_recent_size += length;
+            xSemaphoreGive(s_view);
             if (s_writable && open_log(now)) {
                 if (fwrite(record, 1, length, s_file) != length) fail_storage("write");
                 else s_file_size += length;
@@ -259,7 +298,6 @@ static void writer_task(void *unused)
             if (!prune_files(0)) fail_storage("retention");
             pruned = uptime;
         }
-        xSemaphoreGive(s_lock);
         if (uptime - health >= 60000) {
             // Queue a periodic record even if the application is otherwise silent.
             snprintf(line.text, sizeof(line.text), "logger alive uptime_ms=%lld dropped=%lu reset_reason=%d\n",
@@ -276,8 +314,9 @@ esp_err_t otakulink_logs_init(void)
     s_recent = heap_caps_malloc(RECENT_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *storage = heap_caps_malloc(QUEUE_LINES * sizeof(log_line_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_lock = xSemaphoreCreateMutex();
+    s_view = xSemaphoreCreateMutex();
     s_capture_lock = xSemaphoreCreateMutex();
-    if (!s_recent || !storage || !s_lock || !s_capture_lock) return ESP_ERR_NO_MEM;
+    if (!s_recent || !storage || !s_lock || !s_view || !s_capture_lock) return ESP_ERR_NO_MEM;
     s_queue = xQueueCreateStatic(QUEUE_LINES, sizeof(log_line_t), storage, &s_queue_control);
     esp_err_t err = mount_sd();
     s_writable = err == ESP_OK;
@@ -310,21 +349,29 @@ static esp_err_t busy_response(httpd_req_t *req)
 
 static esp_err_t logs_handler(httpd_req_t *req)
 {
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE)
-        return busy_response(req);
+    log_file_t *files = calloc(MAX_FILES, sizeof(*files));
+    if (!files) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+    size_t count = 0, total = 0;
+    int64_t start = esp_timer_get_time();
+    if (s_mounted && !list_files(files, &count)) {
+        free(files);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read log directory");
+    }
     cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "scan_ms", (esp_timer_get_time() - start) / 1000);
+    cJSON_AddNumberToObject(root, "prune_ms", __atomic_load_n(&s_prune_ms, __ATOMIC_RELAXED));
+    xSemaphoreTake(s_view, portMAX_DELAY);
     cJSON_AddBoolToObject(root, "sd_mounted", s_mounted);
     cJSON_AddBoolToObject(root, "sd_writable", s_writable);
     cJSON_AddStringToObject(root, "error", s_error);
     cJSON_AddStringToObject(root, "current", s_current);
+    xSemaphoreGive(s_view);
     cJSON_AddNumberToObject(root, "card_bytes", s_card_bytes);
     cJSON_AddNumberToObject(root, "limit_bytes", TOTAL_LIMIT);
     cJSON_AddNumberToObject(root, "keep_days", 7);
     cJSON_AddBoolToObject(root, "clock_synced", time(NULL) >= VALID_TIME);
     cJSON_AddNumberToObject(root, "dropped_lines", __atomic_load_n(&s_dropped, __ATOMIC_RELAXED));
     cJSON *array = cJSON_AddArrayToObject(root, "files");
-    log_file_t *files = calloc(MAX_FILES, sizeof(*files));
-    size_t count = files && s_mounted ? list_files(files, MAX_FILES) : 0, total = 0;
     for (size_t i = 0; i < count; ++i) {
         cJSON *item = cJSON_CreateObject();
         cJSON_AddStringToObject(item, "name", files[i].name);
@@ -335,7 +382,6 @@ static esp_err_t logs_handler(httpd_req_t *req)
     }
     free(files);
     cJSON_AddNumberToObject(root, "used_bytes", total);
-    xSemaphoreGive(s_lock);
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!body) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
@@ -350,13 +396,10 @@ static esp_err_t recent_handler(httpd_req_t *req)
 {
     char *copy = malloc(RECENT_SIZE);
     if (!copy) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
-    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE) {
-        free(copy);
-        return busy_response(req);
-    }
+    xSemaphoreTake(s_view, portMAX_DELAY);
     size_t length = s_recent_size;
     memcpy(copy, s_recent, length);
-    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_view);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     char query[24];
@@ -376,7 +419,7 @@ static esp_err_t file_handler(httpd_req_t *req)
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(200)) != pdTRUE)
         return busy_response(req);
     snprintf(path, sizeof(path), LOG_DIR "/%s", name);
-    FILE *file = s_mounted ? fopen(path, "r") : NULL;
+    FILE *file = s_mounted && strcmp(name, s_deleting) ? fopen(path, "r") : NULL;
     if (!file) {
         xSemaphoreGive(s_lock);
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Log not found");

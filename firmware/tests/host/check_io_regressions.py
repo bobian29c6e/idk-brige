@@ -98,7 +98,31 @@ static int httpd_resp_send(httpd_req_t *req, const char *body, int size) {
 #define LOG_DIR "/stub/never-accessed"
 static int s_lock, lock_depth;
 static bool s_mounted = true;
-static char s_download[64];
+static char s_download[64], s_deleting[64];
+// A directory scan must obtain metadata in one pass, including on a full card.
+#define MAX_FILES LOG_MAX_FILES
+#define AM_DIR 16
+#define FR_OK 0
+typedef int FRESULT;
+typedef unsigned FF_DIR;
+typedef struct { char fname[64]; unsigned fsize, fdate, ftime, fattrib; } FILINFO;
+typedef struct { char name[64]; size_t size; time_t modified; } log_file_t;
+static char s_directory[] = "0:/otakulink-logs";
+static unsigned reads, read_error, dir_closed;
+static int f_opendir(FF_DIR *dir, const char *path) {
+    assert(!strcmp(path, s_directory)); *dir = reads = dir_closed = 0; return FR_OK;
+}
+static int f_readdir(FF_DIR *dir, FILINFO *entry) {
+    assert(!lock_depth);
+    if (++reads == read_error) return 1;
+    unsigned i = (*dir)++;
+    *entry = (FILINFO){.fsize=i, .fdate=(46<<9)|(12<<5)|19, .ftime=(9<<11)|(54<<5)|7};
+    if (i == 0) entry->fattrib = AM_DIR;
+    if (i == 1) strcpy(entry->fname, "unrelated.txt");
+    else if (i < 110) snprintf(entry->fname, sizeof(entry->fname), "log-%04u.txt", i);
+    return FR_OK;
+}
+static int f_closedir(FF_DIR *dir) { (void)dir; dir_closed++; return FR_OK; }
 static int finished, close_calls, seek_calls, fail_at;
 static long file_length;
 static size_t bytes_sent;
@@ -183,6 +207,15 @@ static void check_ssid(void) {
 }
 static void check_logs(void) {
     httpd_req_t req = {0};
+    log_file_t files[MAX_FILES];
+    size_t count;
+    assert(list_files(files, &count) && count == 108 && reads == 111 && dir_closed == 1);
+    assert(files[0].size == 2 && files[107].size == 109);
+    struct tm *stamp = localtime(&files[0].modified);
+    assert(stamp && stamp->tm_year == 126 && stamp->tm_mon == 11 && stamp->tm_mday == 19);
+    assert(stamp->tm_hour == 9 && stamp->tm_min == 54 && stamp->tm_sec == 14);
+    read_error = 88;
+    assert(!list_files(files, &count) && dir_closed == 1);
     for (int scenario = 0; scenario < 5; scenario++) {
         fail_at = scenario < 4 ? scenario : 0;
         file_length = scenario == 4 ? 0 : 2050;
@@ -192,9 +225,14 @@ static void check_logs(void) {
         if (fail_at) assert(response_status == 500 && finished == 0 && bytes_sent == 0);
         else assert(response_status == 0 && finished == 1 && bytes_sent == (size_t)file_length);
     }
+    strcpy(s_deleting, "log-20261126-abcdef01-0000.txt");
+    assert(file_handler(&req) == ESP_OK && response_status == 404 && lock_depth == 0);
+    strcpy(s_deleting, "log-20261126-abcdef01-0001.txt");
+    response_status = 0;
+    assert(file_handler(&req) == ESP_OK && response_status == 0 && lock_depth == 0);
     /* Retain this fake only to compile the pre-fix handler for the red check. */
     (void)mock_rewind;
-    puts("PASS logs: seek-end/tell/seek-start failures return 500, all cleanup runs, empty and chunked downloads work");
+    puts("PASS logs: single-pass index, read error, concurrent deletion, seek-end/tell/seek-start failures return 500, all cleanup runs, empty and chunked downloads work");
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -220,6 +258,8 @@ def main():
         (http, "static esp_err_t form_value("),
         (http, "static esp_err_t wifi_handler("),
         (root / "components/otakulink_network/src/otakulink_network.c", "static esp_err_t configure_station("),
+        (root / "components/otakulink_logs/otakulink_logs.c", "static int compare_files("),
+        (root / "components/otakulink_logs/otakulink_logs.c", "static bool list_files("),
         (root / "components/otakulink_logs/otakulink_logs.c", "static esp_err_t file_handler("),
     ]:
         pieces.append(function(path, signature))
