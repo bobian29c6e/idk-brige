@@ -63,8 +63,75 @@ static int esp_http_client_perform(void *client) {
 '''
 code += state[state.index('esp_err_t otakulink_state_set_bridge'):state.index('void otakulink_state_set_custom_sprite')]
 code += bridge[bridge.index('#define RESPONSE_CAPACITY'):bridge.index('static void bridge_task')]
+network = (root/'otakulink_network/src/otakulink_network.c').read_text()
+code += r'''
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_STATE 5
+#define ERR_OK 0
+#define esp_netif_get_handle_from_ifkey(k) k
+#define esp_netif_get_netif_impl_index(k) (!strcmp(k,"WIFI_STA_DEF") ? 1 : -1)
+#define esp_netif_tcpip_exec(fn,arg) fn(arg)
+typedef unsigned ip4_addr_t;
+#define IP4_ADDR(p,a,b,c,d) (*(p)=(a)<<24|(b)<<16|(c)<<8|(d))
+struct netif { bool up; };
+static struct netif wifi = {true};
+#define netif_get_by_index(i) ((i)==1 ? &wifi : NULL)
+#define netif_is_up(n) ((n)->up)
+#define netif_is_link_up(n) ((n)->up)
+static const unsigned local=0xc0a81fa8, mask=0xffffff00;
+#define netif_ip4_addr(n) (&local)
+#define netif_ip4_netmask(n) (&mask)
+#define ip4_addr_isany(p) (!*(p))
+#define ip4_addr_ismulticast(p) ((*(p)>>28)==14)
+#define ip4_addr_isbroadcast(p,n) ((*(p)&255)==255)
+#define ip4_addr_cmp(a,b) (*(a)==*(b))
+#define ip4_addr_netcmp(a,b,m) (!((*(a)^*(b))&*(m)))
+static unsigned probes;
+static int etharp_request(struct netif *n,const ip4_addr_t *ip) {
+    assert(n==&wifi && *ip==0xc0a81f69);
+    probes++;
+    return ERR_OK;
+}
+'''
+code += network[network.index('// Re-resolve only'):network.index('static void check_bridge_recovery')]
+code += r'''
+static void test_stalled_bridge(void) {
+    otakulink_state_snapshot_t s={.bridge="192.168.31.105:8765",.has_update=true,
+        .last_update_ms=61146299,.bridge_failures=1,.bridge_error="timeout"};
+    probe_stalled_bridge(&s,61151319);
+    strcpy(s.bridge_error,"connect");
+    s.bridge_failures=2;
+    probe_stalled_bridge(&s,61156359);
+    assert(!probes);
+    s.bridge_failures=3;
+    probe_stalled_bridge(&s,61161389);
+    assert(probes==1);
+    for (unsigned t=61162389;t<61445609;t+=1000) probe_stalled_bridge(&s,t);
+    assert(probes==10);
+    s.bridge_failures=0;
+    probe_stalled_bridge(&s,61445609);
+    s.bridge_failures=10;
+    s.has_update=false;
+    probe_stalled_bridge(&s,61500000);
+    s.has_update=true;
+    strcpy(s.bridge_error,"http");
+    probe_stalled_bridge(&s,61600000);
+    assert(probes==10);
+    bridge_probe_t p={.index=1,.peer=0xc0a82069};
+    assert(request_bridge_arp(&p)==ESP_ERR_INVALID_STATE);
+    p.peer=local;
+    assert(request_bridge_arp(&p)==ESP_ERR_INVALID_STATE);
+    p.peer=0xc0a81fff;
+    assert(request_bridge_arp(&p)==ESP_ERR_INVALID_STATE);
+    wifi.up=false;
+    p.peer=0xc0a81f69;
+    assert(request_bridge_arp(&p)==ESP_ERR_INVALID_STATE);
+    puts("PASS stalled Bridge: 13:53 outage timing, rate limit, recovery, scope");
+}
+'''
 code += r'''
 int main(void) {
+    test_stalled_bridge();
     const char *a = "192.168.31.105:8765";
     assert(!otakulink_state_set_bridge(a));
     char good[] = "{\"codex\":{\"tokens_today\":42,\"status\":\"idle\"}}";

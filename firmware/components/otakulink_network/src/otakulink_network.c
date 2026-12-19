@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lwip/etharp.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
@@ -229,6 +230,54 @@ static esp_err_t configure_station(const char *ssid, const char *password, bool 
     return err;
 }
 
+// Re-resolve only the previously working, on-link Bridge. Leave other peers,
+// the STA association and the setup AP alone, even during a long outage.
+typedef struct {
+    int index;
+    ip4_addr_t peer;
+} bridge_probe_t;
+
+static esp_err_t request_bridge_arp(void *ctx)
+{
+    bridge_probe_t *probe = ctx;
+    struct netif *sta = netif_get_by_index(probe->index);
+    const ip4_addr_t *peer = &probe->peer;
+    if (!sta || !netif_is_up(sta) || !netif_is_link_up(sta) ||
+        ip4_addr_isany(netif_ip4_addr(sta)) || ip4_addr_isany(peer) ||
+        ip4_addr_ismulticast(peer) || ip4_addr_isbroadcast(peer, sta) ||
+        ip4_addr_cmp(peer, netif_ip4_addr(sta)) ||
+        !ip4_addr_netcmp(peer, netif_ip4_addr(sta), netif_ip4_netmask(sta)))
+        return ESP_ERR_INVALID_STATE;
+    return etharp_request(sta, peer) == ERR_OK ? ESP_OK : ESP_FAIL;
+}
+
+static void probe_stalled_bridge(const otakulink_state_snapshot_t *state, uint32_t now)
+{
+    static uint32_t last_probe;
+    static bool sent;
+    if (!state->has_update || !state->bridge_failures) {
+        sent = false;
+        return;
+    }
+    if (state->bridge_failures < 3 || strcmp(state->bridge_error, "connect") ||
+        !otakulink_bridge_is_stale(now, state->last_update_ms, true) ||
+        (sent && now - last_probe < 30000u))
+        return;
+
+    unsigned a, b, c, d;
+    if (sscanf(state->bridge, "%u.%u.%u.%u:", &a, &b, &c, &d) != 4) return;
+    bridge_probe_t probe = {
+        .index = esp_netif_get_netif_impl_index(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")),
+    };
+    if (probe.index <= 0) return;
+    IP4_ADDR(&probe.peer, a, b, c, d);
+    last_probe = now;
+    sent = true;
+    esp_err_t err = esp_netif_tcpip_exec(request_bridge_arp, &probe);
+    ESP_LOGW(TAG, "Bridge ARP host=%s stale_ms=%lu request=%s", state->bridge,
+             (unsigned long)(now - state->last_update_ms), esp_err_to_name(err));
+}
+
 static void check_bridge_recovery(void)
 {
     taskENTER_CRITICAL(&s_lock);
@@ -241,6 +290,7 @@ static void check_bridge_recovery(void)
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     if (state.has_update && (int32_t)(state.last_update_ms - s_bridge_watch_since_ms) > 0)
         s_bridge_watch_since_ms = state.last_update_ms;
+    probe_stalled_bridge(&state, now);
     uint32_t seconds = otakulink_bridge_setup_remaining(now, s_bridge_watch_since_ms);
     if (seconds == 0 && !otakulink_network_is_provisioning()) {
         esp_err_t err = configure_setup_ap(true);
