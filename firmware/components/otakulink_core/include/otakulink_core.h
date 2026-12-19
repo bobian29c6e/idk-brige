@@ -65,6 +65,8 @@ typedef struct {
 
 bool otakulink_display_mode_parse(const char *value, otakulink_display_mode_t *out);
 const char *otakulink_display_mode_name(otakulink_display_mode_t mode);
+bool otakulink_bridge_connecting(bool configured, bool has_update, uint32_t failures,
+                                 const char *error);
 bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool has_update);
 uint32_t otakulink_bridge_setup_remaining(uint32_t now_ms, uint32_t since_ms);
 bool otakulink_bridge_host_valid(const char *host);

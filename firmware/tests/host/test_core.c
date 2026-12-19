@@ -25,6 +25,12 @@ static void test_display_mode_rejects_removed_and_unknown_modes(void)
 
 static void test_bridge_becomes_stale_only_after_ten_seconds(void)
 {
+    assert(otakulink_bridge_connecting(true, false, 0, ""));
+    assert(otakulink_bridge_connecting(true, false, 1, "connect"));
+    assert(!otakulink_bridge_connecting(true, false, 2, "connect"));
+    assert(!otakulink_bridge_connecting(true, false, 1, "json"));
+    assert(!otakulink_bridge_connecting(false, false, 0, ""));
+    assert(!otakulink_bridge_connecting(true, true, 1, "connect"));
     assert(!otakulink_bridge_is_stale(20000, 10000, true));
     assert(otakulink_bridge_is_stale(20001, 10000, true));
     assert(otakulink_bridge_is_stale(1, 0, false));

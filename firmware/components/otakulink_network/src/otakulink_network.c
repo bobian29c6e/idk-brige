@@ -382,6 +382,9 @@ static void network_event(void *argument,
             s_info.ip[0] = '\0';
         }
         taskEXIT_CRITICAL(&s_lock);
+        // A committed OTA stops Wi-Fi on purpose. Never count this as a
+        // failed connection or replace the reboot screen with a retry prompt.
+        if (ota_screen().phase == REBOOTING) return;
         ++s_disconnect_count;
         ESP_LOGW(TAG, "Wi-Fi 已断开，原因=%u，连续失败=%u/%u",
                  event != NULL ? event->reason : 0, s_disconnect_count,

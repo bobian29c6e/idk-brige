@@ -45,6 +45,15 @@ const char *otakulink_display_mode_name(otakulink_display_mode_t mode)
     return "codex";
 }
 
+// A new target gets one quick TCP retry before reporting a failed startup.
+// Established sessions still use the independent stale-data deadline.
+bool otakulink_bridge_connecting(bool configured, bool has_update, uint32_t failures,
+                                 const char *error)
+{
+    return configured && !has_update &&
+           (failures == 0 || (failures == 1 && error && !strcmp(error, "connect")));
+}
+
 bool otakulink_bridge_is_stale(uint32_t now_ms, uint32_t last_update_ms, bool has_update)
 {
     return !has_update || (uint32_t)(now_ms - last_update_ms) > OTAKULINK_BRIDGE_STALE_MS;

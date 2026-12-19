@@ -53,6 +53,8 @@ static SemaphoreHandle_t s_view;
 static char s_directory[40];
 static uint32_t s_prune_ms;
 static SemaphoreHandle_t s_capture_lock;
+static StaticSemaphore_t s_first_write_storage;
+static SemaphoreHandle_t s_first_write;
 static log_line_t s_capture;
 static TaskHandle_t s_task;
 static vprintf_like_t s_console = vprintf;
@@ -258,20 +260,22 @@ static esp_err_t mount_sd(void)
     // Separate card initialization from the first FAT metadata write.
     vTaskDelay(pdMS_TO_TICKS(150));
     if (mkdir(LOG_DIR, 0755) != 0 && errno != EEXIST) return ESP_FAIL;
-    char path[96], expected[64], actual[64] = {0};
-    snprintf(path, sizeof(path), LOG_DIR "/probe-%08lx.tmp", (unsigned long)s_boot);
-    snprintf(expected, sizeof(expected), "OtakuLink SD verification %08lx", (unsigned long)s_boot);
-    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd < 0) return ESP_FAIL;
-    size_t length = strlen(expected);
-    bool verified = write(fd, expected, length) == (ssize_t)length && fsync(fd) == 0 &&
-                    lseek(fd, 0, SEEK_SET) == 0 && read(fd, actual, length) == (ssize_t)length &&
-                    memcmp(expected, actual, length) == 0;
-    close(fd);
-    unlink(path);
-    if (!verified) return ESP_FAIL;
-    ESP_LOGI(TAG, "SD write/read verification passed");
     return ESP_OK;
+}
+
+// Verify the first real log record instead of creating, syncing and deleting
+// a second file on every boot. The writer owns the stream throughout.
+static bool verify_record(const char *record, size_t length)
+{
+    if (fflush(s_file) || fsync(fileno(s_file))) return false;
+    char path[128], actual[LINE_SIZE + 64];
+    snprintf(path, sizeof(path), LOG_DIR "/%s", s_current);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = length <= sizeof(actual) && lseek(fd, -(off_t)length, SEEK_END) >= 0 &&
+              read(fd, actual, length) == (ssize_t)length && !memcmp(actual, record, length);
+    close(fd);
+    return ok;
 }
 
 static void writer_task(void *unused)
@@ -279,6 +283,7 @@ static void writer_task(void *unused)
     (void)unused;
     log_line_t line;
     int64_t flushed = 0, pruned = 0, health = 0;
+    bool first = true;
     for (;;) {
         bool received = xMessageBufferReceive(s_queue, line.text, sizeof(line.text), pdMS_TO_TICKS(500)) != 0;
         int64_t uptime = esp_timer_get_time() / 1000;
@@ -316,6 +321,14 @@ static void writer_task(void *unused)
                 if (fwrite(record, 1, length, s_file) != length) fail_storage("write");
                 else s_file_size += length;
             }
+            if (first) {
+                if (s_writable) {
+                    if (!verify_record(record, length)) fail_storage("first record verification");
+                    else ESP_LOGD(TAG, "SD write/read verification passed");
+                }
+                first = false;
+                xSemaphoreGive(s_first_write);
+            }
         }
         if (s_writable && s_file && uptime - flushed >= 5000) {
             if (fflush(s_file) || fsync(fileno(s_file))) fail_storage("flush");
@@ -352,10 +365,14 @@ esp_err_t otakulink_logs_init(void)
     s_writable = err == ESP_OK;
     snprintf(s_error, sizeof(s_error), "%s", esp_err_to_name(err));
     if (err != ESP_OK) ESP_LOGW(TAG, "SD unavailable: %s; RAM logging remains available", s_error);
+    s_first_write = xSemaphoreCreateBinaryStatic(&s_first_write_storage);
     if (xTaskCreate(writer_task, "sd_log", 6144, NULL, 2, &s_task) != pdPASS) return ESP_ERR_NO_MEM;
     s_console = esp_log_set_vprintf(capture_log);
     ESP_LOGI(TAG, "Logging ready SD=%s capacity=%llu pins=MOSI11/MISO13/CLK12/CS10 reset=%d",
-             s_writable ? "ready" : s_error, s_card_bytes, esp_reset_reason());
+             err == ESP_OK ? "mounted" : esp_err_to_name(err), s_card_bytes, esp_reset_reason());
+    // Bound startup even when the card fails. Wi-Fi and OTA must remain available.
+    if (err == ESP_OK && xSemaphoreTake(s_first_write, pdMS_TO_TICKS(2000)) != pdTRUE)
+        ESP_LOGW(TAG, "SD first write still pending; continuing boot");
     return ESP_OK;
 }
 

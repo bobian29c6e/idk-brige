@@ -47,7 +47,8 @@ static lv_obj_t *s_status_label;
 static lv_obj_t *s_detail_label;
 static bool s_backlight_pwm_ready;
 static otakulink_display_mode_t s_rendered_mode = (otakulink_display_mode_t)-1;
-static bool s_bridge_offline_visible;
+static bool s_bridge_status_visible;
+static bool s_bridge_connecting;
 static lv_obj_t *s_recovery_hint;
 static lv_obj_t *s_bridge_detail;
 static uint32_t s_setup_seconds = 60;
@@ -509,11 +510,12 @@ static void update_recovery_hint(void)
     }
 }
 
-static void build_bridge_offline_page(void)
+static void build_bridge_status_page(bool connecting)
 {
     reset_scene();
-    label(lv_scr_act(), "BRIDGE OFFLINE", &lv_font_montserrat_28,
-          lv_color_hex(0xFF453A), 0, 38, 480);
+    s_bridge_connecting = connecting;
+    label(lv_scr_act(), connecting ? "CONNECTING" : "BRIDGE OFFLINE", &lv_font_montserrat_28,
+          lv_color_hex(connecting ? 0x69D6A5 : 0xFF453A), 0, 38, 480);
     s_bridge_detail = label(lv_scr_act(), "", &lv_font_montserrat_14,
           lv_color_hex(0xAAB5C2), 0, 77, 480);
     label(lv_scr_act(), "ESP IP", &lv_font_montserrat_14,
@@ -523,9 +525,10 @@ static void build_bridge_offline_page(void)
     s_recovery_hint = label(lv_scr_act(), "", &lv_font_montserrat_14,
           lv_color_hex(0xAAB5C2), 0, 184, 480);
     update_recovery_hint();
-    s_bridge_offline_visible = true;
+    s_bridge_status_visible = true;
     s_rendered_mode = (otakulink_display_mode_t)-1;
-    ESP_LOGW(TAG, "桥接离线，屏幕显示设备 IP=%s", s_device_ip);
+    if (connecting) ESP_LOGI(TAG, "正在连接桥接，设备 IP=%s", s_device_ip);
+    else ESP_LOGW(TAG, "桥接离线，屏幕显示设备 IP=%s", s_device_ip);
 }
 
 static void format_reset(char *out, size_t size, int minutes)
@@ -640,7 +643,7 @@ static bool render_upgrade(int brightness)
         previous = v.phase;
         last_value = -1;
         reset_scene();
-        s_bridge_offline_visible = false;
+        s_bridge_status_visible = false;
         s_rendered_mode = (otakulink_display_mode_t)-1;
         lv_color_t accent = lv_color_hex(0x69D6A5);
         label(lv_scr_act(), pairing ? "OTA PAIRING" : "OTA UPDATE", &lv_font_montserrat_28,
@@ -672,11 +675,14 @@ static bool render_upgrade(int brightness)
 static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms, unsigned frame)
 {
     if (otakulink_bridge_is_stale(now_ms, state->last_update_ms, state->has_update)) {
-        if (!s_bridge_offline_visible) {
-            build_bridge_offline_page();
+        bool connecting = otakulink_bridge_connecting(state->bridge[0] != 0, state->has_update,
+                                                       state->bridge_failures, state->bridge_error);
+        if (!s_bridge_status_visible || connecting != s_bridge_connecting) {
+            build_bridge_status_page(connecting);
         }
         if (s_bridge_detail) {
-            const char *reason = !state->bridge[0] ? "Bridge not set" :
+            const char *reason = connecting ? (state->bridge_failures ? "Retrying" : "Connecting") :
+                !state->bridge[0] ? "Bridge not set" :
                 !strcmp(state->bridge_error, "connect") ? "TCP connect failed" :
                 !strcmp(state->bridge_error, "timeout") ? "Response timeout" :
                 !strcmp(state->bridge_error, "json") ? "Invalid data" :
@@ -688,8 +694,8 @@ static void render_page(const otakulink_state_snapshot_t *state, uint32_t now_ms
         }
         return;
     }
-    if (s_bridge_offline_visible) {
-        s_bridge_offline_visible = false;
+    if (s_bridge_status_visible) {
+        s_bridge_status_visible = false;
         s_rendered_mode = (otakulink_display_mode_t)-1;
     }
     if (s_loaded_sprite_rev != state->sprite_rev) {
@@ -728,11 +734,13 @@ static void scene_task(void *argument)
     }
 }
 
-// Keep the backlight off while the SD card mounts and verifies its first write.
+// Keep the display supply and backlight off through the first SD write.
 esp_err_t otakulink_display_prepare_boot(void)
 {
     ESP_RETURN_ON_ERROR(gpio_set_level(LCD_BACKLIGHT, 0), TAG, "预置背光失败");
-    return gpio_set_direction(LCD_BACKLIGHT, GPIO_MODE_OUTPUT);
+    ESP_RETURN_ON_ERROR(gpio_set_direction(LCD_BACKLIGHT, GPIO_MODE_OUTPUT), TAG, "关闭背光失败");
+    ESP_RETURN_ON_ERROR(gpio_set_level(LCD_POWER_EN, 0), TAG, "预置屏幕电源失败");
+    return gpio_set_direction(LCD_POWER_EN, GPIO_MODE_OUTPUT);
 }
 
 esp_err_t otakulink_display_init(void)
@@ -742,9 +750,9 @@ esp_err_t otakulink_display_init(void)
         .mode = GPIO_MODE_OUTPUT,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&outputs), TAG, "配置屏幕电源失败");
-    gpio_set_level(LCD_POWER_EN, 1);
-    gpio_set_level(LCD_BACKLIGHT, 1);
-    ESP_LOGI(TAG, "屏幕供电 GPIO2=1，背光 GPIO1=1");
+    ESP_RETURN_ON_ERROR(gpio_set_level(LCD_BACKLIGHT, 0), TAG, "关闭启动背光失败");
+    ESP_RETURN_ON_ERROR(gpio_set_level(LCD_POWER_EN, 1), TAG, "开启屏幕电源失败");
+    ESP_LOGI(TAG, "屏幕供电已开启，等待初始化后渐亮");
     vTaskDelay(pdMS_TO_TICKS(50));
 
     const ledc_timer_config_t backlight_timer = {
@@ -760,7 +768,7 @@ esp_err_t otakulink_display_init(void)
         .channel = LEDC_CHANNEL_0,
         .intr_type = LEDC_INTR_DISABLE,
         .timer_sel = LEDC_TIMER_0,
-        .duty = 8191,
+        .duty = 0,
         .hpoint = 0,
     };
     ESP_RETURN_ON_ERROR(ledc_timer_config(&backlight_timer), TAG, "配置背光 PWM 定时器失败");
@@ -889,7 +897,7 @@ void otakulink_display_set_network(const char *ssid, const char *ip, int rssi)
              ssid != NULL ? ssid : "", ip != NULL ? ip : "", rssi);
     strlcpy(s_device_ip, ip != NULL && ip[0] != '\0' ? ip : "0.0.0.0",
             sizeof(s_device_ip));
-    s_bridge_offline_visible = false;
+    s_bridge_status_visible = false;
     otakulink_display_show_boot(status, detail);
 }
 

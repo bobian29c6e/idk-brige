@@ -95,7 +95,11 @@ static int httpd_resp_send(httpd_req_t *req, const char *body, int size) {
 #define pdMS_TO_TICKS(x) (x)
 #define pdTRUE 1
 #define portMAX_DELAY 99999
-#define LOG_DIR "/stub/never-accessed"
+#include <fcntl.h>
+#include <unistd.h>
+#define LOG_DIR "."
+static char s_current[64] = "test-first-record.txt";
+static FILE *s_file;
 static int s_lock, lock_depth;
 static uint32_t s_queue_full, s_capture_busy;
 static int s_queue;
@@ -225,7 +229,18 @@ static void check_ssid(void) {
     assert(config_calls == calls);
     puts("PASS SSID: all 32 bytes reach driver, short/open SSID works, invalid input never reaches driver");
 }
+#undef fopen
+#undef fclose
 static void check_logs(void) {
+    s_file = fopen(s_current, "a");
+    assert(s_file && fputs("prior record\n", s_file) >= 0);
+    const char *record = "new record\n";
+    assert(fputs(record, s_file) >= 0 && verify_record(record, strlen(record)));
+    assert(!verify_record("bad record\n", strlen(record)));
+    assert(!verify_record(record, LINE_SIZE + 65));
+    assert(remove(s_current) == 0 && !verify_record(record, strlen(record)));
+    fclose(s_file);
+    puts("PASS first SD record: append, readback, mismatch, oversized and missing file");
     assert(take_capture_lock() && timed_waits == 0);
     owner = 42;
     assert(!take_capture_lock() && timed_waits == 0);
@@ -309,6 +324,7 @@ def main():
         (logs, "static uint32_t dropped_lines("),
         (logs, "static void enqueue_locked("),
         (logs, "static bool take_capture_lock("),
+        (logs, "static bool verify_record("),
         (sdk / "components/esp_http_server/src/httpd_parse.c", "esp_err_t httpd_query_key_value("),
         (http, "static esp_err_t read_form_body("),
         (http, "static esp_err_t form_value("),
@@ -331,7 +347,7 @@ def main():
             str(source), str(root / "components/otakulink_core/src/otakulink_core.c"), "-o", str(binary),
         ], check=True)
         failed = [name for name in ("form", "ssid", "logs")
-                  if subprocess.run([str(binary), name]).returncode != 0]
+                  if subprocess.run([str(binary), name], cwd=directory).returncode != 0]
         if failed:
             raise SystemExit("FAILED: " + ", ".join(failed))
 

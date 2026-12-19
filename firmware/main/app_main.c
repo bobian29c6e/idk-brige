@@ -9,6 +9,8 @@
 
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "OTAKULINK_APP";
 
@@ -27,6 +29,11 @@ void app_main(void)
     ESP_ERROR_CHECK(otakulink_display_init());
     static otakulink_state_snapshot_t state;
     otakulink_state_get(&state);
+    // Ramp only at boot, before starting the radio. Never flash at 100%.
+    for (int level = 0; level < state.brightness; level += 10) {
+        ESP_ERROR_CHECK(otakulink_display_set_brightness(level));
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
     ESP_ERROR_CHECK(otakulink_display_set_brightness(state.brightness));
     otakulink_display_show_boot("正在连接 Wi-Fi", "等待获取 IP");
 

@@ -17,6 +17,8 @@
 #include <string.h>
 
 #define RESPONSE_CAPACITY (16 * 1024)
+#define FIRST_CONNECT_MS 1800
+#define REQUEST_TIMEOUT_MS 4000
 
 typedef struct {
     char *data;
@@ -29,6 +31,9 @@ static const char *TAG = "OTAKULINK_BRIDGE";
 
 static esp_err_t http_event(esp_http_client_event_t *event)
 {
+    // Only shorten the initial TCP handshake, never the HTTP response deadline.
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED)
+        return esp_http_client_set_timeout_ms(event->client, REQUEST_TIMEOUT_MS);
     if (event->event_id != HTTP_EVENT_ON_DATA || event->data_len <= 0) {
         return ESP_OK;
     }
@@ -57,7 +62,7 @@ static void close_client(void)
     response = (response_buffer_t){0};
 }
 
-static const char *fetch_json(const char *bridge, cJSON **root)
+static const char *fetch_json(const char *bridge, bool first, cJSON **root)
 {
     if (!client) {
         char url[128];
@@ -67,7 +72,8 @@ static const char *fetch_json(const char *bridge, cJSON **root)
         response.capacity = RESPONSE_CAPACITY;
         esp_http_client_config_t config = {
             .url = url, .event_handler = http_event, .user_data = &response,
-            .timeout_ms = 4000, .buffer_size = 4096, .disable_auto_redirect = true,
+            .timeout_ms = first ? FIRST_CONNECT_MS : REQUEST_TIMEOUT_MS,
+            .buffer_size = 4096, .disable_auto_redirect = true,
         };
         client = esp_http_client_init(&config);
         if (!client || esp_http_client_set_header(client, "Connection", "keep-alive") != ESP_OK)
@@ -130,7 +136,8 @@ static bool poll_snapshot(const otakulink_state_snapshot_t *state)
 {
     int64_t start = esp_timer_get_time();
     cJSON *root = NULL;
-    const char *error = fetch_json(state->bridge, &root);
+    bool first = !state->has_update && state->bridge_failures == 0;
+    const char *error = fetch_json(state->bridge, first, &root);
     otakulink_agent_state_t agent;
     if (root) {
         const cJSON *codex = cJSON_GetObjectItemCaseSensitive(root, "codex");
@@ -186,6 +193,14 @@ static void bridge_task(void *argument)
             if (online) ESP_LOGI(TAG, "桥接数据已恢复 host=%s", state.bridge);
             else ESP_LOGW(TAG, "桥接请求中断 host=%s", state.bridge);
             reported_online = online;
+        }
+        // Re-enter the loop so an OTA, lost Wi-Fi or a new target wins over retry.
+        if (!online && !state.has_update && !state.bridge_failures) {
+            otakulink_state_get(&state);
+            if (state.bridge_failures == 1 && !strcmp(state.bridge_error, "connect")) {
+                vTaskDelay(pdMS_TO_TICKS(150));
+                continue;
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
