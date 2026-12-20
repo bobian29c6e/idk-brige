@@ -20,8 +20,7 @@ void app_main(void)
     ESP_ERROR_CHECK(otakulink_display_prepare_boot());
     esp_err_t log_err = otakulink_logs_init();
     if (log_err != ESP_OK) ESP_LOGW(TAG, "日志初始化失败: %s", esp_err_to_name(log_err));
-    esp_err_t err = nvs_flash_init();
-    ESP_ERROR_CHECK(err);
+    ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(otakulink_state_init());
     ESP_ERROR_CHECK(otakulink_sprite_init());
 

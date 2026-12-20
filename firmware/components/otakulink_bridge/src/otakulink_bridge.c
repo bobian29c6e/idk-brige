@@ -132,7 +132,9 @@ static void parse_agent(const cJSON *object, otakulink_agent_state_t *agent)
     agent->needs_input = json_bool(object, "needs_input");
 }
 
-static bool poll_snapshot(const otakulink_state_snapshot_t *state)
+typedef enum { POLL_FAILED, POLL_ONLINE, POLL_RETRY } poll_result_t;
+
+static poll_result_t poll_snapshot(const otakulink_state_snapshot_t *state)
 {
     int64_t start = esp_timer_get_time();
     cJSON *root = NULL;
@@ -153,7 +155,8 @@ static bool poll_snapshot(const otakulink_state_snapshot_t *state)
     bool accepted = otakulink_state_finish_poll(state->bridge_generation,
                         *error ? NULL : &agent, error, end / 1000, elapsed);
     if (*error || !accepted) close_client();
-    return accepted && !*error;
+    if (accepted && first && !strcmp(error, "connect")) return POLL_RETRY;
+    return accepted && !*error ? POLL_ONLINE : POLL_FAILED;
 }
 
 static void bridge_task(void *argument)
@@ -188,21 +191,14 @@ static void bridge_task(void *argument)
             ESP_LOGI(TAG, "开始轮询桌面桥接 http://%s", state.bridge);
         }
 
-        bool online = poll_snapshot(&state);
+        poll_result_t result = poll_snapshot(&state);
+        bool online = result == POLL_ONLINE;
         if (online != reported_online) {
             if (online) ESP_LOGI(TAG, "桥接数据已恢复 host=%s", state.bridge);
             else ESP_LOGW(TAG, "桥接请求中断 host=%s", state.bridge);
             reported_online = online;
         }
-        // Re-enter the loop so an OTA, lost Wi-Fi or a new target wins over retry.
-        if (!online && !state.has_update && !state.bridge_failures) {
-            otakulink_state_get(&state);
-            if (state.bridge_failures == 1 && !strcmp(state.bridge_error, "connect")) {
-                vTaskDelay(pdMS_TO_TICKS(150));
-                continue;
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(result == POLL_RETRY ? 150 : 1000));
     }
 }
 

@@ -738,19 +738,16 @@ static void scene_task(void *argument)
 esp_err_t otakulink_display_prepare_boot(void)
 {
     ESP_RETURN_ON_ERROR(gpio_set_level(LCD_BACKLIGHT, 0), TAG, "预置背光失败");
-    ESP_RETURN_ON_ERROR(gpio_set_direction(LCD_BACKLIGHT, GPIO_MODE_OUTPUT), TAG, "关闭背光失败");
     ESP_RETURN_ON_ERROR(gpio_set_level(LCD_POWER_EN, 0), TAG, "预置屏幕电源失败");
-    return gpio_set_direction(LCD_POWER_EN, GPIO_MODE_OUTPUT);
-}
-
-esp_err_t otakulink_display_init(void)
-{
     gpio_config_t outputs = {
         .pin_bit_mask = (1ULL << LCD_POWER_EN) | (1ULL << LCD_BACKLIGHT),
         .mode = GPIO_MODE_OUTPUT,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&outputs), TAG, "配置屏幕电源失败");
-    ESP_RETURN_ON_ERROR(gpio_set_level(LCD_BACKLIGHT, 0), TAG, "关闭启动背光失败");
+    return gpio_config(&outputs);
+}
+
+esp_err_t otakulink_display_init(void)
+{
     ESP_RETURN_ON_ERROR(gpio_set_level(LCD_POWER_EN, 1), TAG, "开启屏幕电源失败");
     ESP_LOGI(TAG, "屏幕供电已开启，等待初始化后渐亮");
     vTaskDelay(pdMS_TO_TICKS(50));
