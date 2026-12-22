@@ -120,6 +120,12 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "last_update_ms", state->last_update_ms);
     cJSON_AddNumberToObject(root, "uptime_ms", esp_timer_get_time() / 1000);
     cJSON_AddNumberToObject(root, "rssi", network.rssi);
+    cJSON_AddNumberToObject(root, "wifi_beacon_timeouts", network.beacon_timeouts);
+    cJSON_AddNumberToObject(root, "wifi_disconnects", network.disconnects);
+    cJSON_AddNumberToObject(root, "bridge_polls", state->bridge_polls);
+    cJSON_AddNumberToObject(root, "bridge_poll_errors", state->bridge_poll_errors);
+    cJSON_AddNumberToObject(root, "bridge_wake_late_ms", state->bridge_wake_late_ms);
+    cJSON_AddNumberToObject(root, "bridge_max_wake_late_ms", state->bridge_max_wake_late_ms);
     cJSON_AddNumberToObject(root, "wifi_disconnect_reason", network.last_disconnect_reason);
     cJSON_AddBoolToObject(root, "wifi_connected", network.connected);
     cJSON_AddBoolToObject(root, "provisioning", network.provisioning);

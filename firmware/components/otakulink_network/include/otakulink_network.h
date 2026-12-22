@@ -17,6 +17,8 @@ typedef struct {
     char ssid[33];
     char ip[16];
     int rssi;
+    uint32_t beacon_timeouts;
+    uint32_t disconnects;
     uint8_t last_disconnect_reason;
 } otakulink_network_info_t;
 

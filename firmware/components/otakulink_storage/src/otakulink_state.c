@@ -150,7 +150,8 @@ esp_err_t otakulink_state_set_bridge(const char *host)
 }
 
 bool otakulink_state_finish_poll(uint32_t generation, const otakulink_agent_state_t *codex,
-                                 const char *error, uint32_t now_ms, uint32_t elapsed_ms)
+                                 const char *error, uint32_t now_ms, uint32_t elapsed_ms,
+                                 uint32_t wake_late_ms)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     // Reject late responses, even if the address changed from A to B and back.
@@ -159,6 +160,11 @@ bool otakulink_state_finish_poll(uint32_t generation, const otakulink_agent_stat
         return false;
     }
     s_state.bridge_elapsed_ms = elapsed_ms;
+    ++s_state.bridge_polls;
+    if (!codex) ++s_state.bridge_poll_errors;
+    s_state.bridge_wake_late_ms = wake_late_ms;
+    if (wake_late_ms > s_state.bridge_max_wake_late_ms)
+        s_state.bridge_max_wake_late_ms = wake_late_ms;
     strlcpy(s_state.bridge_error, error, sizeof(s_state.bridge_error));
     if (codex) {
         s_state.codex = *codex;

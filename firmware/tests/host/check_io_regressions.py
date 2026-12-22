@@ -64,7 +64,15 @@ typedef struct {
 } wifi_config_t;
 static wifi_config_t applied;
 static int config_calls;
-static struct { char ssid[33]; bool connected; int rssi; } s_info;
+typedef struct { char ssid[33]; bool connected; int rssi; } otakulink_network_info_t;
+static otakulink_network_info_t s_info;
+static int beacon, rssi_reads;
+static int esp_wifi_sta_get_rssi(int *out) {
+    ++rssi_reads;
+    if (!beacon) return ESP_FAIL;
+    *out = beacon;
+    return ESP_OK;
+}
 static int esp_wifi_set_mode(int mode) { (void)mode; return ESP_OK; }
 static int esp_wifi_set_config(int iface, wifi_config_t *config) {
     (void)iface; applied = *config; config_calls++; return ESP_OK;
@@ -299,11 +307,33 @@ static void check_logs(void) {
     (void)mock_rewind;
     puts("PASS logs: single-pass index, read error, concurrent deletion, seek-end/tell/seek-start failures return 500, all cleanup runs, empty and chunked downloads work");
 }
+static void check_radio(void) {
+    otakulink_network_info_t n;
+    s_info.connected = true;
+    s_info.rssi = -49;
+    for (beacon = -85; beacon <= -40; ++beacon) {
+        otakulink_network_get_info(&n);
+        assert(n.rssi == beacon);
+    }
+    beacon = 0;
+    otakulink_network_get_info(&n);
+    assert(n.rssi == 0 && n.connected);
+    s_info.connected = false;
+    int before = rssi_reads;
+    otakulink_network_get_info(&n);
+    assert(!n.connected && !n.rssi && rssi_reads == before);
+    for (requested = 0; requested <= 30; ++requested) {
+        lvgl_task(NULL);
+        assert(slept == (requested >= 20 ? 2 : 1));
+    }
+    puts("PASS live RSSI, missing samples, offline and 100 Hz LVGL sleep");
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     if (!strcmp(argv[1], "form")) check_form();
     else if (!strcmp(argv[1], "ssid")) check_ssid();
     else if (!strcmp(argv[1], "logs")) check_logs();
+    else if (!strcmp(argv[1], "radio")) check_radio();
     else return 2;
 }
 '''
@@ -335,6 +365,23 @@ def main():
         (root / "components/otakulink_logs/otakulink_logs.c", "static esp_err_t file_handler("),
     ]:
         pieces.append(function(path, signature))
+    pieces.append(function(root / "components/otakulink_network/src/otakulink_network.c",
+                           "void otakulink_network_get_info("))
+    pieces.append(r"""
+// Run exactly one iteration at the production tick rate, after the other stubs.
+#undef pdMS_TO_TICKS
+#define pdMS_TO_TICKS(ms) ((ms) / 10)
+typedef uint32_t TickType_t;
+static uint32_t requested, slept;
+#define xSemaphoreTakeRecursive(lock, timeout) pdTRUE
+#define xSemaphoreGiveRecursive(lock) ((void)0)
+#define lv_timer_handler() requested
+#define present_canvas() ((void)0)
+#define vTaskDelay(ticks) do { slept = (ticks); return; } while (0)
+""")
+    pieces.append(function(root / "components/otakulink_display/src/otakulink_display.c",
+                           "static void lvgl_task("))
+    pieces.append("#undef pdMS_TO_TICKS\n#define pdMS_TO_TICKS(ms) (ms)")
     pieces.append(CHECKS)
     with tempfile.TemporaryDirectory(prefix="otakulink-io-") as directory:
         source = Path(directory) / "checks.c"
@@ -346,7 +393,7 @@ def main():
             "-I" + str(root / "components/otakulink_logs/include"),
             str(source), str(root / "components/otakulink_core/src/otakulink_core.c"), "-o", str(binary),
         ], check=True)
-        failed = [name for name in ("form", "ssid", "logs")
+        failed = [name for name in ("form", "ssid", "logs", "radio")
                   if subprocess.run([str(binary), name], cwd=directory).returncode != 0]
         if failed:
             raise SystemExit("FAILED: " + ", ".join(failed))

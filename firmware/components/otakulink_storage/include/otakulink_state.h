@@ -31,6 +31,10 @@ typedef struct {
     char bridge_error[24];
     uint32_t bridge_failures;
     uint32_t bridge_elapsed_ms;
+    uint32_t bridge_polls;
+    uint32_t bridge_poll_errors;
+    uint32_t bridge_wake_late_ms;
+    uint32_t bridge_max_wake_late_ms;
     uint32_t last_update_ms;
     bool has_update;
     uint32_t sprite_rev;
@@ -44,7 +48,8 @@ esp_err_t otakulink_state_set_mode(otakulink_display_mode_t mode);
 esp_err_t otakulink_state_set_brightness(int brightness);
 esp_err_t otakulink_state_set_bridge(const char *host);
 bool otakulink_state_finish_poll(uint32_t generation, const otakulink_agent_state_t *codex,
-                                 const char *error, uint32_t now_ms, uint32_t elapsed_ms);
+                                 const char *error, uint32_t now_ms, uint32_t elapsed_ms,
+                                 uint32_t wake_late_ms);
 void otakulink_state_set_custom_sprite(bool custom);
 
 #ifdef __cplusplus

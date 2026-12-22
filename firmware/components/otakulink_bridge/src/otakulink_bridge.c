@@ -134,7 +134,7 @@ static void parse_agent(const cJSON *object, otakulink_agent_state_t *agent)
 
 typedef enum { POLL_FAILED, POLL_ONLINE, POLL_RETRY } poll_result_t;
 
-static poll_result_t poll_snapshot(const otakulink_state_snapshot_t *state)
+static poll_result_t poll_snapshot(const otakulink_state_snapshot_t *state, int rssi, uint32_t wake_late_ms)
 {
     int64_t start = esp_timer_get_time();
     cJSON *root = NULL;
@@ -149,11 +149,16 @@ static poll_result_t poll_snapshot(const otakulink_state_snapshot_t *state)
     }
     int64_t end = esp_timer_get_time();
     uint32_t elapsed = (end - start) / 1000;
-    if (*error || elapsed >= 1000)
-        ESP_LOGW(TAG, "host=%s result=%s elapsed_ms=%lu", state->bridge,
-                 *error ? error : "slow", (unsigned long)elapsed);
+    if (*error || elapsed >= 1000 || wake_late_ms >= 100) {
+        otakulink_network_info_t now;
+        otakulink_network_get_info(&now);
+        const char *result = *error ? error : (elapsed >= 1000 ? "slow" : "late");
+        ESP_LOGW(TAG, "host=%s result=%s elapsed_ms=%lu rssi_start=%d rssi_end=%d wake_late_ms=%lu beacon_timeouts=%lu",
+                 state->bridge, result, (unsigned long)elapsed, rssi, now.rssi,
+                 (unsigned long)wake_late_ms, (unsigned long)now.beacon_timeouts);
+    }
     bool accepted = otakulink_state_finish_poll(state->bridge_generation,
-                        *error ? NULL : &agent, error, end / 1000, elapsed);
+                        *error ? NULL : &agent, error, end / 1000, elapsed, wake_late_ms);
     if (*error || !accepted) close_client();
     if (accepted && first && !strcmp(error, "connect")) return POLL_RETRY;
     return accepted && !*error ? POLL_ONLINE : POLL_FAILED;
@@ -165,7 +170,11 @@ static void bridge_task(void *argument)
     (void)argument;
     uint32_t generation = UINT32_MAX;
     bool reported_online = false;
+    int64_t expected_us = 0;
     while (true) {
+        // Only measure a normal poll sleep, never time spent paused for OTA or setup.
+        int64_t late_us = expected_us ? esp_timer_get_time() - expected_us : 0;
+        expected_us = 0;
         if (ota_busy()) { close_client(); vTaskDelay(pdMS_TO_TICKS(250)); continue; }
         otakulink_network_info_t network;
         otakulink_network_get_info(&network);
@@ -191,14 +200,16 @@ static void bridge_task(void *argument)
             ESP_LOGI(TAG, "开始轮询桌面桥接 http://%s", state.bridge);
         }
 
-        poll_result_t result = poll_snapshot(&state);
+        poll_result_t result = poll_snapshot(&state, network.rssi, late_us > 0 ? late_us / 1000 : 0);
         bool online = result == POLL_ONLINE;
         if (online != reported_online) {
             if (online) ESP_LOGI(TAG, "桥接数据已恢复 host=%s", state.bridge);
             else ESP_LOGW(TAG, "桥接请求中断 host=%s", state.bridge);
             reported_online = online;
         }
-        vTaskDelay(pdMS_TO_TICKS(result == POLL_RETRY ? 150 : 1000));
+        uint32_t delay_ms = result == POLL_RETRY ? 150 : 1000;
+        expected_us = esp_timer_get_time() + delay_ms * 1000;
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }
 

@@ -22,6 +22,8 @@ code = r'''
 #define ESP_ERR_HTTP_EAGAIN 3
 #define ESP_ERR_TIMEOUT 4
 #define ESP_LOGW(...) ((void)0)
+typedef struct { int rssi; unsigned beacon_timeouts; } otakulink_network_info_t;
+static void otakulink_network_get_info(otakulink_network_info_t *out) { out->rssi = -61; }
 #define xSemaphoreTake(...) ((void)0)
 #define xSemaphoreGive(...) ((void)0)
 #define HTTP_EVENT_ON_DATA 1
@@ -142,45 +144,49 @@ int main(void) {
     assert(!otakulink_state_set_bridge(a));
     char good[] = "{\"codex\":{\"tokens_today\":42,\"status\":\"idle\"}}";
     body = good;
-    for (int i=0;i<1000;i++) assert(poll_snapshot(&s_state) == POLL_ONLINE);
+    for (int i=0;i<1000;i++) assert(poll_snapshot(&s_state, -60, 0) == POLL_ONLINE);
     assert(connect_ms == 1800 && config.timeout_ms == 4000);
     assert(created == 1 && cleaned == 0 && s_state.codex.tokens_today == 42);
     uint32_t last = s_state.last_update_ms;
     failure = ESP_ERR_HTTP_CONNECT;
-    assert(poll_snapshot(&s_state) == POLL_FAILED && !strcmp(s_state.bridge_error,"connect"));
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_FAILED && !strcmp(s_state.bridge_error,"connect"));
     assert(cleaned == 1);
     failure = ESP_ERR_HTTP_EAGAIN;
-    assert(poll_snapshot(&s_state) == POLL_FAILED && !strcmp(s_state.bridge_error,"timeout"));
+    assert(poll_snapshot(&s_state, -60, 123) == POLL_FAILED && !strcmp(s_state.bridge_error,"timeout"));
+    assert(s_state.bridge_wake_late_ms == 123 && s_state.bridge_poll_errors == 2);
     failure = 0;
     complete = false;
-    assert(poll_snapshot(&s_state) == POLL_FAILED && !strcmp(s_state.bridge_error,"incomplete"));
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_FAILED && !strcmp(s_state.bridge_error,"incomplete"));
     complete = true;
     status = 503;
-    assert(poll_snapshot(&s_state) == POLL_FAILED && !strcmp(s_state.bridge_error,"http"));
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_FAILED && !strcmp(s_state.bridge_error,"http"));
     status = 200;
     body = "{}";
-    assert(poll_snapshot(&s_state) == POLL_FAILED && !strcmp(s_state.bridge_error,"json"));
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_FAILED && !strcmp(s_state.bridge_error,"json"));
     char big[20000]; memset(big,'x',sizeof(big)); big[sizeof(big)-1]=0;
     body = big;
-    assert(poll_snapshot(&s_state) == POLL_FAILED && !strcmp(s_state.bridge_error,"incomplete"));
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_FAILED && !strcmp(s_state.bridge_error,"incomplete"));
     assert(s_state.last_update_ms == last && s_state.bridge_failures == 6);
     body = good;
-    assert(poll_snapshot(&s_state) == POLL_ONLINE && !s_state.bridge_failures && !s_state.bridge_error[0]);
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_ONLINE && !s_state.bridge_failures && !s_state.bridge_error[0]);
+    assert(!s_state.bridge_wake_late_ms && s_state.bridge_max_wake_late_ms == 123);
+    assert(s_state.bridge_poll_errors == 6 && s_state.bridge_polls == 1007);
     otakulink_state_snapshot_t old = s_state;
     assert(!otakulink_state_set_bridge(a) && s_state.has_update);
     assert(!otakulink_state_set_bridge("192.168.31.199:8765"));
     assert(!otakulink_state_set_bridge(a));
-    assert(poll_snapshot(&old) == POLL_FAILED && !s_state.has_update && s_state.last_update_ms == 0);
+    assert(poll_snapshot(&old, -60, 0) == POLL_FAILED && !s_state.has_update && s_state.last_update_ms == 0);
+    assert(s_state.bridge_polls == 1007 && s_state.bridge_poll_errors == 6);
     assert(created == cleaned);
     failure = ESP_ERR_HTTP_CONNECT;
     old.has_update = false;
-    assert(poll_snapshot(&old) == POLL_FAILED && !s_state.bridge_failures);
-    assert(poll_snapshot(&s_state) == POLL_RETRY && connect_ms == 1800 && s_state.bridge_failures==1);
-    assert(poll_snapshot(&s_state) == POLL_FAILED && connect_ms==4000 && s_state.bridge_failures==2);
+    assert(poll_snapshot(&old, -60, 0) == POLL_FAILED && !s_state.bridge_failures);
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_RETRY && connect_ms == 1800 && s_state.bridge_failures==1);
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_FAILED && connect_ms==4000 && s_state.bridge_failures==2);
     failure = 0;
-    assert(poll_snapshot(&s_state) == POLL_ONLINE && connect_ms==4000 && s_state.bridge_failures==0);
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_ONLINE && connect_ms==4000 && s_state.bridge_failures==0);
     close_client();
-    assert(poll_snapshot(&s_state) == POLL_ONLINE && connect_ms==4000);
+    assert(poll_snapshot(&s_state, -60, 0) == POLL_ONLINE && connect_ms==4000);
     close_client();
     assert(created==cleaned);
     puts("PASS bridge: 1000 polls, split/oversize bodies, failure recovery, late A-B-A responses");

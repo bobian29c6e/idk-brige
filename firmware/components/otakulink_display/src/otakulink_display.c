@@ -292,7 +292,9 @@ static void lvgl_task(void *argument)
             xSemaphoreGiveRecursive(s_lvgl_lock);
             wait_ms = wait_ms < 5 ? 5 : wait_ms;
             wait_ms = wait_ms > 20 ? 20 : wait_ms;
-            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+            // At 100 Hz a 5–9 ms delay rounds down to a yield, starving lower priorities.
+            TickType_t ticks = pdMS_TO_TICKS(wait_ms);
+            vTaskDelay(ticks ? ticks : 1);
         }
     }
 }

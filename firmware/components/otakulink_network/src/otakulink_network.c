@@ -370,11 +370,20 @@ static void network_event(void *argument,
         return;
     }
 
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_BEACON_TIMEOUT) {
+        taskENTER_CRITICAL(&s_lock);
+        ++s_info.beacon_timeouts;
+        taskEXIT_CRITICAL(&s_lock);
+        ESP_LOGW(TAG, "Wi-Fi beacon timeout");
+        return;
+    }
+
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *event = event_data;
         taskENTER_CRITICAL(&s_lock);
         s_info.connected = false;
         s_info.rssi = 0;
+        ++s_info.disconnects;
         s_info.last_disconnect_reason = event != NULL ? event->reason : 0;
         bool provisioning = s_info.provisioning;
         bool applying_credentials = s_applying_credentials;
@@ -528,6 +537,9 @@ void otakulink_network_get_info(otakulink_network_info_t *out)
     taskENTER_CRITICAL(&s_lock);
     *out = s_info;
     taskEXIT_CRITICAL(&s_lock);
+    // Use the latest beacon outside the lock. Zero means no valid measurement.
+    int rssi;
+    out->rssi = out->connected && esp_wifi_sta_get_rssi(&rssi) == ESP_OK ? rssi : 0;
 }
 
 bool otakulink_network_is_provisioning(void)
