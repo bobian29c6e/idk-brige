@@ -54,6 +54,13 @@ typedef int esp_err_t;
 #define WIFI_MODE_APSTA 3
 #define WIFI_MODE_STA 1
 #define WIFI_IF_STA 0
+#define WIFI_BW_HT20 1
+static int bandwidth_calls, bandwidth_error;
+static int esp_wifi_set_bandwidth(int iface, int bandwidth) {
+    assert(iface == WIFI_IF_STA && bandwidth == WIFI_BW_HT20);
+    ++bandwidth_calls;
+    return bandwidth_error;
+}
 /* Match the SDK's fixed-width STA SSID field: no extra terminator byte. */
 typedef struct {
     struct {
@@ -231,10 +238,14 @@ static void check_ssid(void) {
     assert(!strcmp(s_info.ssid, ssid));
     assert(configure_station("short", "", true) == ESP_OK);
     assert(!strcmp((char *)applied.sta.ssid, "short") && applied.sta.ssid[31] == 0);
+    assert(bandwidth_calls == 2);
+    bandwidth_error = ESP_FAIL;
+    assert(configure_station("fallback", "password123", false) == ESP_OK);
+    assert(!strcmp((char *)applied.sta.ssid, "fallback"));
     int calls = config_calls;
     assert(configure_station("123456789012345678901234567890123", "password123", false) == ESP_ERR_INVALID_ARG);
     assert(configure_station(NULL, "password123", false) == ESP_ERR_INVALID_ARG);
-    assert(config_calls == calls);
+    assert(config_calls == calls && bandwidth_calls == 3);
     puts("PASS SSID: all 32 bytes reach driver, short/open SSID works, invalid input never reaches driver");
 }
 #undef fopen

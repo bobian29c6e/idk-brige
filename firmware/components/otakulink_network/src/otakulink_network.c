@@ -218,6 +218,11 @@ static esp_err_t configure_station(const char *ssid, const char *password, bool 
     if (err != ESP_OK) {
         return err;
     }
+    // Keep the setup AP unchanged and preserve connectivity if the driver rejects HT20.
+    err = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "设置 STA HT20 失败: %s", esp_err_to_name(err));
+    }
     err = esp_wifi_set_config(WIFI_IF_STA, &config);
     if (err != ESP_OK) {
         return err;
