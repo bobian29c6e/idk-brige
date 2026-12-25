@@ -277,10 +277,6 @@ final class StatusService {
         return nil
     }
 
-    private func todayStartEpoch() -> Double {
-        Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
-    }
-
     /// Lossy UTF-8 read (matches Python's errors="ignore") split into lines.
     private func readLines(_ url: URL) -> [Substring]? {
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -401,39 +397,121 @@ final class StatusService {
         }
     }
 
-    static func codexTokenDelta(lines: [Substring], since dayStart: TimeInterval) -> Int {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
+    private struct DailyUsage {
         var previousTotal: Int?
-        var tokensToday = 0
-        for line in lines where line.contains("\"token_count\"") {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let payload = obj["payload"] as? [String: Any],
-                  payload["type"] as? String == "token_count",
-                  let info = payload["info"] as? [String: Any],
-                  let usage = info["total_token_usage"] as? [String: Any],
-                  let total = (usage["total_tokens"] as? NSNumber)?.intValue,
-                  let timestamp = obj["timestamp"] as? String,
-                  let date = fractional.date(from: timestamp) ?? plain.date(from: timestamp) else { continue }
-            if date.timeIntervalSince1970 >= dayStart, total != previousTotal {
-                if let last = (info["last_token_usage"] as? [String: Any])?["total_tokens"] as? NSNumber {
-                    tokensToday += max(0, last.intValue)
-                } else if let previousTotal {
-                    tokensToday += total >= previousTotal ? total - previousTotal : total
-                }
-            }
-            previousTotal = total
-        }
-        return tokensToday
+        var tokens = 0
+        var limits: [String: Any]?
+        var limitsAt: TimeInterval = 0
     }
 
-    private func readCodex() -> CodexStatus {
+    private struct LogCursor {
+        let inode: ino_t
+        let modified: timespec
+        let size: UInt64
+        let offset: UInt64
+        let anchor: Data
+        let committed: DailyUsage
+        let visible: DailyUsage
+    }
+
+    // Accessed only by the serial base refresh queue, never by the HTTP or lifecycle queues.
+    private var cursors: [URL: LogCursor] = [:]
+    private var cursorDay: TimeInterval?
+    private static let tokenMarker = Data("\"token_count\"".utf8)
+
+    private func consume(_ line: Data, since start: TimeInterval, into usage: inout DailyUsage) {
+        guard line.range(of: Self.tokenMarker) != nil,
+              let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let payload = obj["payload"] as? [String: Any],
+              payload["type"] as? String == "token_count" else { return }
+        let timestamp = parseISO(obj["timestamp"] as? String)
+        if let limits = payload["rate_limits"] as? [String: Any], (timestamp ?? 0) >= usage.limitsAt {
+            usage.limits = limits
+            usage.limitsAt = timestamp ?? 0
+        }
+        guard let info = payload["info"] as? [String: Any],
+              let totals = info["total_token_usage"] as? [String: Any],
+              let total = (totals["total_tokens"] as? NSNumber)?.intValue,
+              let timestamp else { return }
+        if timestamp >= start, total != usage.previousTotal {
+            if let last = (info["last_token_usage"] as? [String: Any])?["total_tokens"] as? NSNumber {
+                usage.tokens += max(0, last.intValue)
+            } else if let previous = usage.previousTotal {
+                usage.tokens += total >= previous ? total - previous : total
+            }
+        }
+        usage.previousTotal = total
+    }
+
+    static func codexTokenDelta(lines: [Substring], since dayStart: TimeInterval) -> Int {
+        let reader = StatusService()
+        var usage = DailyUsage()
+        for line in lines { reader.consume(Data(line.utf8), since: dayStart, into: &usage) }
+        return usage.tokens
+    }
+
+    private func dailyUsage(_ url: URL, since start: TimeInterval) throws -> DailyUsage {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var meta = stat()
+        guard fstat(file.fileDescriptor, &meta) == 0, meta.st_size >= 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let size = UInt64(meta.st_size)
+        var offset: UInt64 = 0
+        var usage = DailyUsage()
+        if let old = cursors[url], old.inode == meta.st_ino {
+            if size == old.size, old.modified.tv_sec == meta.st_mtimespec.tv_sec,
+               old.modified.tv_nsec == meta.st_mtimespec.tv_nsec { return old.visible }
+            // A truncate followed by rapid regrowth can look like an append.
+            if size > old.size, old.offset > 0 {
+                try file.seek(toOffset: old.offset - UInt64(old.anchor.count))
+                if try file.read(upToCount: old.anchor.count) == old.anchor {
+                    offset = old.offset
+                    usage = old.committed
+                }
+            }
+        }
+        try file.seek(toOffset: offset)
+        var position = offset
+        var pending = Data()
+        while position < size {
+            try autoreleasepool {
+                guard let block = try file.read(upToCount: Int(min(256 * 1024, size - position))),
+                      !block.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+                position += UInt64(block.count)
+                var from = block.startIndex
+                for index in block.indices where block[index] == 10 {
+                    pending.append(block[from..<index])
+                    consume(pending, since: start, into: &usage)
+                    pending = Data()
+                    from = index + 1
+                }
+                pending.append(block[from...])
+            }
+        }
+        // Preview a valid last line without a newline, but replay it once it is complete.
+        let boundary = size - UInt64(pending.count)
+        var visible = usage
+        if !pending.isEmpty { consume(pending, since: start, into: &visible) }
+        let length = Int(min(boundary, 256))
+        try file.seek(toOffset: boundary - UInt64(length))
+        let anchor = try file.read(upToCount: length) ?? Data()
+        guard anchor.count == length else { throw CocoaError(.fileReadCorruptFile) }
+        cursors[url] = LogCursor(inode: meta.st_ino, modified: meta.st_mtimespec,
+                                 size: size, offset: boundary, anchor: anchor,
+                                 committed: usage, visible: visible)
+        return visible
+    }
+
+    func readCodex(todayStart: TimeInterval = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970) -> CodexStatus {
         let now = Date().timeIntervalSince1970
-        let todayStart = todayStartEpoch()
+        if cursorDay != todayStart {
+            cursors.removeAll()
+            cursorDay = todayStart
+        }
         var lastMtime: TimeInterval = 0
-        var activeFiles: [(url: URL, mtime: TimeInterval)] = []
+        var activeFiles: [URL] = []
         let fm = FileManager.default
         let root = URL(fileURLWithPath: codexDir)
 
@@ -444,7 +522,7 @@ final class StatusService {
                 if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate?.timeIntervalSince1970 {
                     if mtime > lastMtime { lastMtime = mtime }
-                    if mtime >= todayStart { activeFiles.append((url, mtime)) }
+                    if mtime >= todayStart { activeFiles.append(url) }
                 }
             }
         }
@@ -452,17 +530,14 @@ final class StatusService {
         var tokensToday = 0
         var latestRateLimits: [String: Any]? = nil
         var latestRateLimitsTs: Double = 0
-        for (url, _) in activeFiles {
-            guard let lines = readLines(url) else { continue }
-            tokensToday += Self.codexTokenDelta(lines: lines, since: todayStart)
-            for line in lines where line.contains("\"token_count\"") {
-                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                      let payload = obj["payload"] as? [String: Any],
-                      payload["type"] as? String == "token_count" else { continue }
-                if let rl = payload["rate_limits"] as? [String: Any] {
-                    let e = parseISO(obj["timestamp"] as? String) ?? 0
-                    if e >= latestRateLimitsTs { latestRateLimitsTs = e; latestRateLimits = rl }
-                }
+        let active = Set(activeFiles)
+        cursors = cursors.filter { active.contains($0.key) }
+        for url in activeFiles {
+            guard let usage = (try? dailyUsage(url, since: todayStart)) ?? cursors[url]?.visible else { continue }
+            tokensToday += usage.tokens
+            if let limits = usage.limits, usage.limitsAt >= latestRateLimitsTs {
+                latestRateLimits = limits
+                latestRateLimitsTs = usage.limitsAt
             }
         }
 
