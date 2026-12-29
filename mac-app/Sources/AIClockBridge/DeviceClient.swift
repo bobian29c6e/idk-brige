@@ -7,6 +7,7 @@ import Foundation
 struct DeviceInfo {
     var petSpaceError = false
     var firmware = ""
+    var deviceID = ""
     var otaID = ""
     var ip = ""
     var ssid = ""
@@ -32,7 +33,10 @@ struct DeviceInfo {
         var info = DeviceInfo()
         info.petSpaceError = obj["pet_space_error"] as? Bool == true
         info.firmware = obj["firmware"] as? String ?? ""
-        if obj["ota"] as? Bool == true { info.otaID = obj["device_id"] as? String ?? "" }
+        if let id = obj["device_id"] as? String, UpgradeSession.valid(id) {
+            info.deviceID = id.lowercased()
+            if obj["ota"] as? Bool == true { info.otaID = id }
+        }
         info.ip = obj["ip"] as? String ?? ""
         info.ssid = obj["ssid"] as? String ?? ""
         info.bridge = obj["bridge"] as? String ?? ""
@@ -441,6 +445,46 @@ final class DeviceClient {
         "paired_bridge.\(target.host ?? ""):\(target.port ?? 80)"
     }
 
+    // IP keys are discovery hints. Once learned, the board ID follows DHCP moves.
+    private static func identityKey(_ key: String) -> String { "identity." + key }
+
+    static func priorPairing(for info: DeviceInfo, key: String, manual: Bool) -> String? {
+        let id = info.deviceID
+        let identity = preferences.string(forKey: identityKey(key))
+        if identity == id { return key }
+        if !id.isEmpty {
+            let records = preferences.dictionaryRepresentation()
+            if let match = records.first(where: {
+                $0.key.hasPrefix("identity.paired_bridge.") && $0.value as? String == id
+            }) {
+                return String(match.key.dropFirst("identity.".count))
+            }
+            // Legacy preferences had no board IDs. Only migrate a manually selected,
+            // disconnected board with exactly one matching unclaimed local pairing.
+            if manual, identity == nil, records[key] == nil, !info.bridge.isEmpty,
+               info.bridgeError == "connect", info.bridgeFailures >= 3,
+               info.lastUpdateS < 0 || info.lastUpdateS >= 10 {
+                let matches = records.keys.filter {
+                    $0.hasPrefix("paired_bridge.") && records[$0] as? String == info.bridge
+                }
+                if matches.count == 1, records[identityKey(matches[0])] == nil {
+                    return matches[0]
+                }
+            }
+        }
+        return (identity ?? "").isEmpty ? key : nil
+    }
+
+    private static func remember(_ address: String, key: String, id: String, prior: String?) {
+        preferences.set(address, forKey: key)
+        preferences.set(id, forKey: identityKey(key))
+        guard !id.isEmpty else { return }
+        if let prior, prior != key {
+            preferences.removeObject(forKey: prior)
+            preferences.removeObject(forKey: identityKey(prior))
+        }
+    }
+
     static func healPairingIfNeeded(port: UInt16) {
         let now = Date()
         let entries = presence.devices
@@ -474,8 +518,10 @@ final class DeviceClient {
         let address = "\(local):\(port)"
         let key = pairingKey(target)
         let known = preferences.string(forKey: key)
+        // Learn IDs even for healthy pairings created before the upgrade.
+        let identified = preferences.string(forKey: identityKey(key)) != nil
         guard checks[ip, default: BridgeRecovery()].begin(address: address, now: Date(),
-            online: online, known: known) else { completion(); return }
+            online: online && identified, known: known) else { completion(); return }
         let wasSelected = target == baseURL
         fetchInfo(target: target) { result in
             func finish(_ reason: String, failed: Bool = false) {
@@ -488,20 +534,27 @@ final class DeviceClient {
             guard (!wasSelected || baseURL == target), route(ip) == local,
                   preferences.string(forKey: key) == known,
                   info.bridgeError != "wifi" else { finish("等待网络稳定"); return }
+            let prior = priorPairing(for: info, key: key, manual: isManuallySelected && target == baseURL && !online)
+            let previous = prior.flatMap { preferences.string(forKey: $0) }
             if info.bridge == address {
-                if known != address { preferences.set(address, forKey: key) }
+                remember(address, key: key, id: info.deviceID, prior: prior)
                 finish(info.diagnosis(expected: address), failed: info.lastUpdateS < 0 || info.lastUpdateS > 10)
                 return
             }
-            if !info.bridge.isEmpty && info.bridge != known {
+            if !info.bridge.isEmpty && info.bridge != previous, let prior, prior == key {
                 preferences.removeObject(forKey: key)
+                preferences.removeObject(forKey: identityKey(key))
             }
             guard BridgeRecovery.shouldUpdate(current: info.bridge, desired: address,
-                   known: known, selected: target == baseURL) else {
+                   known: previous, selected: target == baseURL && prior != nil) else {
                 finish(info.diagnosis(expected: address)); return
             }
             postForm(path: "api/bridge", fields: ["host": address], target: target) { error in
-                if error == nil { preferences.set(address, forKey: key) }
+                if error == nil, preferences.string(forKey: key) == known,
+                   prior.map({ preferences.string(forKey: $0) == previous }) ?? true {
+                    remember(address, key: key, id: info.deviceID, prior: prior)
+                    FileHandle.standardError.write(Data("[recovery] ESP \(ip) bridge \(info.bridge) -> \(address)\n".utf8))
+                }
                 finish(error == nil ? "地址已更新，等待回连" : "地址更新失败", failed: error != nil)
             }
         }
