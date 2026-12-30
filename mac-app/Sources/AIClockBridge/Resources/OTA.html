@@ -111,15 +111,27 @@ function chunk(f,at,blockSize=8192){
 }
 // UI
 const $=s=>document.querySelector(s);
-const [id,ip,mode]=location.hash.slice(1).split(',');
-const show=s=>$('output').textContent=s;
-let device,firmware,key,nonce,stop=false,busy=false;
+const native=window.otakuNative;
+const [id,ip,mode]=native?native.target:location.hash.slice(1).split(',');
+function publish(){
+  if(!native)return;
+  native.send({state:{busy,confirmed,ready:!!device,version:device?.version||'',model:device?.model||'',
+    message:$('output').textContent,progress:$('progress').value,canCancel:!$('#cancel').disabled,
+    chosen:$('#fileInfo').textContent,canStart:!!firmware,authorized:!!key,
+    clients:Array.from($('#clients').children,row=>row.firstChild.textContent)}});
+}
+function show(s){$('output').textContent=s;publish()}
+let device,firmware,key,nonce,stop=false,busy=false,confirmed=false;
 async function call(path,body=new Uint8Array()){
   let data;
   try{
-    const r=await fetch('./'+path,{method:'POST',body,cache:'no-store',redirect:'error'});
-    if(!r.ok)throw Error();
-    data=await r.json();
+    if(native){
+      data=JSON.parse(await native.send({path,body:btoa(String.fromCharCode(...body))}));
+    }else{
+      const r=await fetch('./'+path,{method:'POST',body,cache:'no-store',redirect:'error'});
+      if(!r.ok)throw Error();
+      data=await r.json();
+    }
   }catch{throw Object.assign(Error('连接中断，请检查设备'),{code:'transport'})}
   if(path!=='key' && data.device_id!==id && !(data.error && data.code==='transport' && !data.device_id))
     throw Error('设备已改变，操作已停止');
@@ -130,9 +142,11 @@ async function call(path,body=new Uint8Array()){
   return data;
 }
 const keyID=async()=> (await sha(key)).slice(0,8);
-async function refresh(){
+async function refresh(statusOnly=false){
   device=await call('status');
   $('#target').textContent=ip+'  ·  '+device.model+'  ·  '+id+'\n当前版本  v'+device.version;
+
+  if(statusOnly)return;
   const local=(await call('key')).key;
   key=local?raw(local):null;
   const mine=key?hex(await keyID()):'';
@@ -146,7 +160,8 @@ async function refresh(){
       const btn=document.createElement('button');
       btn.textContent='撤销';
       btn.onclick=()=>run(async()=>{
-        if(!confirm('撤销 '+client.id+' 的升级权限？'))return;
+        const approved=native ? await native.send({revoke:client.id}) : confirm('撤销 '+client.id+' 的升级权限？');
+        if(!approved)return;
         await challenge();await signed('revoke',raw(client.id));
         if(client.id===mine)await call('key',new Uint8Array(1));
         await refresh();show('授权已撤销');
@@ -159,7 +174,7 @@ async function refresh(){
 async function pair(){
   show('正在请求配对码…');
   const p=await call('pair');
-  const code=prompt('输入 ESP 屏幕上的六位配对码，120 秒内有效');
+  const code=native?await native.send({prompt:true}):prompt('输入 ESP 屏幕上的六位配对码，120 秒内有效');
   if(!/^\d{6}$/.test(code||''))throw Error('已取消，配对码将在 120 秒内失效');
   const s=await srp(id,code,raw(p.salt),raw(p.B));
   // Check local persistence before consuming one of the four slots.
@@ -232,9 +247,15 @@ async function transfer(f,restarting){
   checkTransfer(end);
 }
 async function upgrade(){
+  confirmed=false;
+  if(native || mode==='auto'){
+    const previous=device.version;
+    await refresh();
+    if(previous!==device.version){firmware=null;throw Error('设备版本已变化，请重新选择文件')}
+  }
   if(!key)await pair();
   const f=firmware;
-  $('#cancel').disabled=false;
+  $('#cancel').disabled=false;publish();
   try{
     for(let pass=0;;pass++){
       nonce=null;
@@ -275,38 +296,48 @@ async function upgrade(){
     try{s=await call('status')}catch{continue}
     if(s.state==='rollback'||s.state==='failed')throw Error('设备未升级或已回滚  '+s.reason);
     if(s.state==='success' && s.version===f.v && s.build===version(f.v)[1]){
-      await refresh();show('升级成功，已确认 v'+f.v);return;
+      await refresh();confirmed=true;show('升级成功，已确认 v'+f.v);return;
     }
   }
   throw Error('尚未确认自检结果，请重新查看设备版本');
 }
 async function run(fn){
   if(busy)return;
-  busy=true;stop=false;
+  busy=true;stop=false;publish();
   $('#start').disabled=$('#file').disabled=$('#pair').disabled=true;
   try{await fn()}catch(e){show(e.message)}
   finally{
     busy=false;
     $('#file').disabled=!device;
     $('#start').disabled=!firmware;
-    $('#pair').disabled=!device;
+    $('#pair').disabled=!device;publish();
   }
 }
-$('#file').onchange=()=>run(async()=>{
-  const f=$('#file').files[0];
+async function chooseFile(f){
   firmware=null;$('#fileInfo').textContent='';$('progress').value=0;
   if(!f)return;
   if(f.size>device.capacity)throw Error('文件超过设备容量');
   firmware=await verify(new Uint8Array(await f.arrayBuffer()),device);
   $('#fileInfo').textContent='新版本  v'+firmware.v+'  ·  '+(f.size/1048576).toFixed(2)+' MiB';
   show('✓ 型号匹配　✓ 签名有效　✓ 空间充足');
-});
+}
+$('#file').onchange=()=>run(()=>chooseFile($('#file').files[0]));
 $('#start').onclick=()=>run(upgrade);
 $('#cancel').onclick=()=>{stop=true;show('正在取消…')};
 $('#pair').onclick=()=>run(pair);
 $('details').open=mode==='manage';
 run(async()=>{
-  await refresh();
+  if(!native && mode==='auto'){
+    $('.pick').style.display='none';
+    $('details').hidden=true;
+    $('#start').textContent='立即更新';
+    await refresh(true);
+    const response=await fetch('./firmware',{cache:'no-store'});
+    if(!response.ok)throw Error('请重新打开更新窗口');
+    await chooseFile(await response.blob());
+    return;
+  }
+  await refresh(native && mode!=='manage');
   show(device.state==='rollback'?'上次升级已回滚  '+device.reason:'请选择签名的 .bin 固件');
 });
 </script></html>

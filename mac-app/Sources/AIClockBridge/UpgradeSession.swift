@@ -1,8 +1,8 @@
-import AppKit
+import Foundation
 import Network
 import Security
 
-// This listener is separate from the LAN status service. Never follow a device redirect.
+// One serial transport per device. Never follow a device redirect.
 final class UpgradeSession: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let inUse = NSError(domain: "OTA", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有升级任务，请等待完成或取消"])
     static func valid(_ id: String) -> Bool {
@@ -11,62 +11,37 @@ final class UpgradeSession: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
     private let id: String
     private var ip: String
     private var canReplay = false
-    private var server: HTTPServer!
-    private let lock = NSLock()
-    private var last = Date.distantPast
-    var recent: Bool {
-        guard lock.try() else { return true }
-        defer { lock.unlock() }
-        return Date().timeIntervalSince(last) < 35
-    }
+    private let queue = DispatchQueue(label: "OtakuLink.update")
     private static let failed = Data(#"{"code":"transport","error":"设备没有响应或地址已改变"}"#.utf8)
 
-    init(ip: String, id: String, manage: Bool) throws {
-        guard IPv4Address(ip) != nil, Self.valid(id),
-              let url = Bundle.main.url(forResource: "OTA", withExtension: "html") ??
-                        Bundle.module.url(forResource: "OTA", withExtension: "html") else { throw URLError(.badURL) }
-        let page = try Data(contentsOf: url)
+    init(ip: String, id: String) throws {
+        guard IPv4Address(ip) != nil, Self.valid(id) else { throw URLError(.badURL) }
         self.ip = ip
         self.id = id
         super.init()
-        let base = "/" + UUID().uuidString + "/"
-        var posts: [String: (Data) -> Data] = [:]
-        for action in ["key", "status", "pair", "challenge", "upload", "cancel", "revoke"] {
-            posts[base + action] = { [weak self] data in
-                guard let self else { return Self.failed }
-                self.lock.lock()
-                defer { self.lock.unlock() }
-                if action == "key" { return self.vault(data) }
-                if action == "upload" { self.last = Date() }
-                if action == "cancel" { self.last = .distantPast }
-                if let result = self.send(self.ip, action, data) { return result }
-                if action == "status" {
-                    let candidates = DispatchQueue.main.sync { DeviceClient.presence.devices.map(\.ip) }
-                    for host in candidates where host != self.ip && IPv4Address(host) != nil {
-                        if let result = self.send(host, action, data) {
-                            self.ip = host
-                            return result
-                        }
-                    }
-                }
-                return Self.failed
-            }
-        }
-        server = HTTPServer(port: 0, routes: [base: {page}], postRoutes: posts)
-        try server.start { port in
-            DispatchQueue.main.async {
-                let fragment = id + "," + ip + (manage ? ",manage" : "")
-                NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(port)\(base)#\(fragment)")!)
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now()+900) { [weak self] in self?.expire() }
     }
 
-    private func expire() {
-        if recent { DispatchQueue.main.asyncAfter(deadline: .now()+60) { [weak self] in self?.expire() } }
-        else { close() }
+    func request(_ action: String, _ body: Data, reply: @escaping (Data) -> Void) {
+        let candidates = action == "status" ? DeviceClient.presence.devices.map(\.ip) : []
+        queue.async { [self] in
+            let result = perform(action, body, candidates)
+            DispatchQueue.main.async { reply(result) }
+        }
     }
-    func close() { server.stop() }
+
+    private func perform(_ action: String, _ data: Data, _ candidates: [String]) -> Data {
+        if action == "key" { return vault(data) }
+        guard ["status", "pair", "challenge", "upload", "cancel", "revoke"].contains(action)
+        else { return Self.failed }
+        if let result = send(ip, action, data) { return result }
+        for host in candidates where host != ip && IPv4Address(host) != nil {
+            if let result = send(host, action, data) {
+                ip = host
+                return result
+            }
+        }
+        return Self.failed
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {

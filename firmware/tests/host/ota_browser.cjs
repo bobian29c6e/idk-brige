@@ -10,6 +10,7 @@ module.exports=async function({call,html,id,image,v,hex,sha}){
   let largest=0,commits=0,inject=false,received=0,lost=false,busy=false,restarted=false,recovered=false;
   const server=http.createServer(async(req,res)=>{
     res.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    if(req.url==='/test/firmware'){res.end(Buffer.from(image));return}
     if(req.method==='GET'){res.setHeader('Content-Type','text/html;charset=utf-8');res.end(html);return}
     const parts=[];
     for await(const part of req)parts.push(part);
@@ -87,8 +88,9 @@ module.exports=async function({call,html,id,image,v,hex,sha}){
     await choose(image);await wait('签名有效');
     await page.click('#start');await page.click('#cancel');await wait('操作已取消');
     assert(!committed);
-    await page.reload();await wait('请选择');
-    await choose(image);await wait('签名有效');
+    await page.goto(url+',auto');await page.reload();await wait('签名有效');
+    assert.equal(await page.locator('#start').textContent(),'立即更新');
+    assert(!committed && await page.locator('.pick').isHidden());
     inject=true;
     await page.click('#start');await wait('升级成功');
     assert(lost && recovered && (legacy ? restarted : busy && !restarted));

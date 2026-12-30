@@ -96,4 +96,5 @@ app.setActivationPolicy(.accessory)
 let menuBar = MenuBarController(service: service, usage: usage, port: port)
 _ = menuBar // retain
 usage.startAutoRefresh()
+Task { @MainActor in FirmwareFeed.shared.start() }
 app.run()
