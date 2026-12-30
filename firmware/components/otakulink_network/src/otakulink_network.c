@@ -541,6 +541,7 @@ void otakulink_network_get_info(otakulink_network_info_t *out)
     }
     taskENTER_CRITICAL(&s_lock);
     *out = s_info;
+    out->connecting = s_reconfigure_pending;
     taskEXIT_CRITICAL(&s_lock);
     // Use the latest beacon outside the lock. Zero means no valid measurement.
     int rssi;
@@ -630,6 +631,7 @@ esp_err_t otakulink_network_scan(otakulink_wifi_network_t *networks,
         strlcpy(networks[i].ssid, (const char *)records[i].ssid,
                 sizeof(networks[i].ssid));
         networks[i].rssi = records[i].rssi;
+        networks[i].secured = records[i].authmode != WIFI_AUTH_OPEN;
     }
     *count = found;
     return ESP_OK;

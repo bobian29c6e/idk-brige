@@ -129,6 +129,7 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "wifi_disconnect_reason", network.last_disconnect_reason);
     cJSON_AddBoolToObject(root, "wifi_connected", network.connected);
     cJSON_AddBoolToObject(root, "provisioning", network.provisioning);
+    if (network.connecting) cJSON_AddBoolToObject(root, "wifi_connecting", true);
     cJSON_AddNumberToObject(root, "setup_countdown_s", network.setup_countdown_s);
     cJSON_AddBoolToObject(root, "pet_space_error", otakulink_sprite_space_error());
     cJSON_AddNumberToObject(root, "sprite_rev", state->sprite_rev);
@@ -286,8 +287,7 @@ static esp_err_t wifi_handler(httpd_req_t *req)
     static const char PAGE[] =
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
         "<title>OtakuLink</title><style>body{font:16px system-ui;max-width:520px;margin:48px auto;padding:0 20px}</style>"
-        "<h1>正在连接</h1><p>设备正在尝试连接新 Wi-Fi。成功后配网热点会自动关闭，"
-        "请在路由器或桌面桥接程序中查找设备。</p>";
+        "<h1>正在连接</h1><p>请查看设备屏幕。连接成功后，手机会自动断开桌宠热点。</p>";
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     esp_err_t response = httpd_resp_send(req, PAGE, HTTPD_RESP_USE_STRLEN);
     ESP_LOGI(TAG, "[配网HTTP] wifi_submit response=%s", esp_err_to_name(response));
@@ -325,6 +325,7 @@ static esp_err_t wifi_scan_handler(httpd_req_t *req)
             cJSON *network = cJSON_CreateObject();
             cJSON_AddStringToObject(network, "ssid", networks[i].ssid);
             cJSON_AddNumberToObject(network, "rssi", networks[i].rssi);
+            cJSON_AddBoolToObject(network, "secured", networks[i].secured);
             cJSON_AddItemToArray(root, network);
         }
     }
@@ -543,22 +544,12 @@ static esp_err_t root_handler(httpd_req_t *req)
         }
         log_setup_request(req, "page");
         httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-        static const char SETUP_PAGE[] =
-            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-            "<title>OtakuLink 配网</title><style>body{font:16px system-ui;max-width:520px;margin:36px auto;padding:0 20px;color:#18202a}"
-            "label{display:block;margin:18px 0 6px}input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #aab5c2;border-radius:6px}"
-            "button{margin-top:22px;padding:12px 18px;border:0;border-radius:6px;background:#1769e0;color:white;font-weight:600}"
-            "#status{color:#b42318}</style>"
-            "<h1>OtakuLink 配网</h1><form method=post action=/api/wifi>"
-            "<label>Wi-Fi 名称</label><input name=ssid list=networks maxlength=32 required>"
-            "<datalist id=networks></datalist>"
-            "<label>Wi-Fi 密码</label><input name=password type=text maxlength=63>"
-            "<button type=submit>连接 Wi-Fi</button></form><p id=status>正在搜索附近网络...</p>"
-            "<script>const l=document.getElementById('networks'),s=document.getElementById('status');fetch('/api/wifi/scan').then(r=>r.json()).then(a=>{for(const n of a){const o=document.createElement('option');o.value=n.ssid;o.label=n.rssi+' dBm';l.append(o)}s.textContent=a.length?'请选择网络并输入密码':'未搜索到网络，请手动输入名称'}).catch(()=>s.textContent='搜索失败，请手动输入名称')</script>";
+        extern const char setup_page[] asm("_binary_setup_html_start");
         httpd_resp_set_type(req, "text/html; charset=utf-8");
-        esp_err_t err = httpd_resp_send(req, SETUP_PAGE, HTTPD_RESP_USE_STRLEN);
+        size_t length = strlen(setup_page);
+        esp_err_t err = httpd_resp_send(req, setup_page, length);
         ESP_LOGI(TAG, "[配网HTTP] page status=200 bytes=%u send=%s",
-                 (unsigned)(sizeof(SETUP_PAGE) - 1), esp_err_to_name(err));
+                 (unsigned)length, esp_err_to_name(err));
         return err;
     }
     static const char PAGE[] =

@@ -13,6 +13,7 @@ extern "C" {
 typedef struct {
     bool connected;
     bool provisioning;
+    bool connecting;
     uint32_t setup_countdown_s;
     char ssid[33];
     char ip[16];
@@ -25,6 +26,7 @@ typedef struct {
 typedef struct {
     char ssid[33];
     int rssi;
+    bool secured;
 } otakulink_wifi_network_t;
 
 esp_err_t otakulink_network_start(void);

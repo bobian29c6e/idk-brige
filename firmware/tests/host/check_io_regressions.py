@@ -71,8 +71,9 @@ typedef struct {
 } wifi_config_t;
 static wifi_config_t applied;
 static int config_calls;
-typedef struct { char ssid[33]; bool connected; int rssi; } otakulink_network_info_t;
+typedef struct { char ssid[33]; bool connected, connecting; int rssi; } otakulink_network_info_t;
 static otakulink_network_info_t s_info;
+static bool s_reconfigure_pending;
 static int beacon, rssi_reads;
 static int esp_wifi_sta_get_rssi(int *out) {
     ++rssi_reads;
@@ -320,11 +321,15 @@ static void check_logs(void) {
 }
 static void check_radio(void) {
     otakulink_network_info_t n;
+    s_reconfigure_pending = true;
+    otakulink_network_get_info(&n);
+    assert(n.connecting);
+    s_reconfigure_pending = false;
     s_info.connected = true;
     s_info.rssi = -49;
     for (beacon = -85; beacon <= -40; ++beacon) {
         otakulink_network_get_info(&n);
-        assert(n.rssi == beacon);
+        assert(n.rssi == beacon && !n.connecting);
     }
     beacon = 0;
     otakulink_network_get_info(&n);

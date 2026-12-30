@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连接 Wi-Fi · OtakuLink</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#eef6ff;color:#091934;font:16px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;--blue:#0766e5}
+main{max-width:500px;margin:auto;padding:clamp(20px,4vh,40px) 16px}
+header{padding:0 4px;color:#586881}
+strong{color:var(--blue);font-size:19px}
+h1{font-size:32px;letter-spacing:-.5px;margin:10px 0 4px;color:#081935}
+h2,label{font-size:20px;font-weight:650;margin:0}
+.row,button{display:flex;align-items:center;gap:8px}
+.row{justify-content:space-between;margin:18px 0 8px}
+button,input{font:inherit;color:inherit;background:none;border:0;min-width:0}
+button{color:var(--blue);cursor:pointer;font-weight:550;min-height:46px;padding:0 3px;touch-action:manipulation}
+button:disabled{opacity:.56;cursor:default}
+button:active{opacity:.7}
+svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.box,input{background:white;border-radius:16px}
+#list{padding:4px;max-height:216px;overflow:auto}
+.net{width:100%;min-height:54px;text-align:left;padding:9px 14px;gap:14px;color:#748299}
+.net+.net{border-top:1px solid #eaf0f6}
+.net span{flex:1;color:#121c30;overflow-wrap:anywhere;white-space:pre-wrap;font-size:18px}
+.net[aria-pressed=true]{background:#deedff;color:var(--blue);border-radius:12px}
+.net .lock{width:19px;color:#566276}
+.net[aria-pressed=false] .check{visibility:hidden}
+#manual{width:100%;justify-content:space-between;margin:5px 0}
+label{display:block;margin:18px 0 10px}
+input{padding:15px;width:100%;font-size:17px}
+input:focus-visible,button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+#password{flex:1}
+#toggle{padding:0 14px}
+#submit{width:100%;background:var(--blue);color:white;justify-content:center;border-radius:15px;font-size:20px;font-weight:650;margin:24px 0 12px;min-height:55px}
+p{margin:0;color:#56667e;overflow-wrap:anywhere}
+footer{text-align:center;color:#62728b;font-size:14px}
+#status:not(:empty){margin:12px 2px}
+#error{color:#ae2931;margin:12px 0}
+#error:empty{display:none}
+</style>
+<svg style="display:none" aria-hidden="true">
+<symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path stroke-width="3" d="m3 12 6 6L21 6"/></symbol>
+</svg>
+<main>
+<header><strong>OtakuLink</strong><h1>连接 Wi-Fi</h1>请选择电脑正在用的 Wi-Fi<br>仅支持 2.4 GHz</header>
+<form action="/api/wifi" method="post" autocomplete="off">
+<div class="row" id="scanRow" hidden><h2>附近的 Wi-Fi</h2>
+<button type="button" id="scan"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 16-5l2 3m0-6v6h-6M21 13a9 9 0 0 1-16 5l-2-3m0 6v-6h6"/></svg>重新搜索</button></div>
+<p id="status" role="status"></p>
+<div id="list" class="box" hidden></div>
+<button type="button" id="manual" hidden>手动输入网络名称<svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+<div id="custom"><label for="ssid">Wi-Fi 名称</label><input id="ssid" name="ssid" maxlength="32" required autocapitalize="off" spellcheck="false"></div>
+<div id="credentials"><label for="password">Wi-Fi 密码</label>
+<div class="box row" style="margin:0"><input id="password" type="password" name="password" maxlength="63" autocomplete="off" autocapitalize="off" spellcheck="false">
+<button type="button" id="toggle" hidden><svg viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg><span>显示</span></button></div></div>
+<p id="error" role="alert"></p>
+<button id="submit">连接 Wi-Fi</button>
+<footer>连接成功后，手机会自动断开桌宠热点</footer>
+</form>
+</main>
+<script>
+const $=id=>document.getElementById(id),form=document.querySelector('form'),
+  list=$('list'),scan=$('scan'),manual=$('manual'),custom=$('custom'),
+  ssid=$('ssid'),pass=$('password'),toggle=$('toggle'),submit=$('submit'),
+  statusLine=$('status'),error=$('error')
+let selected=null,busy=false,scanning=false
+function showPassword(show){
+  pass.type=show?'text':'password'
+  toggle.lastElementChild.textContent=show?'隐藏':'显示'
+}
+toggle.hidden=false
+toggle.onclick=()=>showPassword(pass.type==='password')
+function choose(net){
+  if(busy)return
+  const value=net?net.ssid:''
+  if(ssid.value!==value){pass.value='';showPassword(false)}
+  selected=net
+  ssid.value=value
+  custom.hidden=!!net
+  ssid.required=!net
+  $('credentials').hidden=pass.disabled=!!net&&!net.secured
+  for(const b of list.children)b.setAttribute('aria-pressed',b.dataset.name===value)
+  error.textContent=''
+  if(!net)ssid.focus()
+}
+manual.onclick=()=>choose(null)
+function network(n){
+  const b=document.createElement('button')
+  b.type='button';b.className='net';b.dataset.name=n.ssid
+  const level=n.rssi>=-60?3:n.rssi>=-75?2:1
+  const icon=id=>'<svg aria-hidden="true" class="'+id+'"><use href="#'+id+'"/></svg>'
+  b.innerHTML='<svg viewBox="0 0 24 24" stroke-width="3"><path opacity="'+(level===3?1:.25)+'" d="M2 8Q12 0 22 8"/><path opacity="'+(level>=2?1:.25)+'" d="M5 12Q12 6 19 12"/><path d="M8.5 16Q12 13 15.5 16M12 20h.1"/></svg><span></span>'+(n.secured?icon('lock'):'')+icon('check')
+  b.querySelector('span').textContent=n.ssid
+  b.setAttribute('aria-label',n.ssid+'，信号'+['','弱','一般','强'][level]+(n.secured?'，需要密码':'，无需密码'))
+  b.setAttribute('aria-pressed',!!selected&&selected.ssid===n.ssid)
+  b.onclick=()=>choose(n)
+  return b
+}
+async function request(path,options={}){
+  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),10000)
+  try{
+    const r=await fetch('/api/'+path,{...options,cache:'no-store',signal:ctrl.signal})
+    if(!r.ok)throw Error()
+    return path==='wifi'?null:await r.json()
+  }finally{clearTimeout(timer)}
+}
+async function search(){
+  if(busy||scanning)return
+  scanning=scan.disabled=true
+  statusLine.textContent='正在搜索附近的 Wi-Fi…'
+  try{
+    const nets=await request('wifi/scan')
+    if(!nets.length){
+      list.hidden=true
+      custom.hidden=false
+      selected=null
+      pass.disabled=$('credentials').hidden=false
+      statusLine.textContent='没有搜到 Wi-Fi，请重新搜索或手动输入。'
+      return
+    }
+    list.textContent=''
+    for(const n of nets.sort((a,b)=>b.rssi-a.rssi))list.appendChild(network(n))
+    list.hidden=false
+    statusLine.textContent=''
+    if(selected&&!nets.some(n=>n.ssid===selected.ssid&&n.secured===selected.secured)){
+      custom.hidden=false;selected=null;pass.disabled=$('credentials').hidden=false
+      for(const b of list.children)b.setAttribute('aria-pressed','false')
+    }
+  }catch{
+    statusLine.textContent='搜索失败，请重试或手动输入网络名称。'
+    if(list.hidden)custom.hidden=false
+  }finally{scanning=scan.disabled=false}
+}
+function lockForm(locked){
+  busy=locked
+  for(const b of form.querySelectorAll('button'))b.disabled=locked
+  ssid.readOnly=pass.readOnly=locked
+}
+form.onsubmit=async e=>{
+  e.preventDefault()
+  if(busy)return
+  const size=v=>new TextEncoder().encode(v).length
+  const password=pass.disabled?'':pass.value
+  if(!ssid.value){error.textContent='请选择 Wi-Fi 或手动输入网络名称。';return}
+  if(size(ssid.value)>32){error.textContent='网络名称太长，最多 32 个英文字符或 10 个汉字。';return}
+  if((password||(selected&&selected.secured))&&(size(password)<8||size(password)>63)){
+    error.textContent='请输入正确的 Wi-Fi 密码，一般为 8 到 63 位。';pass.focus();return
+  }
+  if(scanning){error.textContent='正在搜索，请稍后再点连接。';return}
+  error.textContent=''
+  showPassword(false)
+  lockForm(true)
+  submit.textContent='正在连接…'
+  const name=ssid.value
+  try{
+    await request('wifi',{method:'POST',body:new URLSearchParams({ssid:name,password})})
+  }catch{
+    error.textContent='未能确认提交结果，请查看设备屏幕。若仍在设置页面，请重试。'
+    lockForm(false);submit.textContent='重新连接';return
+  }
+  const end=Date.now()+35000
+  while(Date.now()<end){
+    await new Promise(resolve=>setTimeout(resolve,2000))
+    let state
+    try{state=await request('info')}catch{continue}
+    if(state.wifi_connecting)continue
+    if(state.wifi_connected&&state.ssid===name&&!state.provisioning){
+      pass.value='';submit.textContent='连接成功';return
+    }
+    if(state.provisioning&&!state.wifi_connected){
+      error.textContent='没能连上 Wi-Fi，请检查密码或选择其他网络。';break
+    }
+  }
+  if(!error.textContent)error.textContent='请查看设备屏幕确认连接结果。若已连接，请关闭此页。'
+  lockForm(false);submit.textContent='重新连接'
+}
+if(window.fetch&&window.AbortController&&window.TextEncoder){
+  $('scanRow').hidden=manual.hidden=false
+  custom.hidden=true;ssid.required=false
+  scan.onclick=search
+  search()
+}else form.onsubmit=null
+</script>
+</html>
