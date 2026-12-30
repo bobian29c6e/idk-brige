@@ -42,6 +42,9 @@ final class WatchStatusTests: XCTestCase {
     }
 
     func testWatchRequestsNeverReplaceESPAddressOrMarkItConnected() {
+        let presence = DeviceClient.presence
+        DeviceClient.presence = DevicePresence()
+        defer { DeviceClient.presence = presence }
         let savedHost = DeviceClient.host
         let savedSeen = DeviceClient.lastSeenIP
         let savedPoll = DeviceClient.devicePollAt
@@ -57,6 +60,9 @@ final class WatchStatusTests: XCTestCase {
         XCTAssertEqual(DeviceClient.host, "192.0.2.10")
         XCTAssertEqual(DeviceClient.lastSeenIP, "192.0.2.10")
         XCTAssertEqual(DeviceClient.devicePollAt, .distantPast)
+        DeviceClient.observePoll(path: "/snapshot", ip: "192.0.2.11")
+        XCTAssertEqual(DeviceClient.host, "192.0.2.10") // Unverified source
+        DeviceClient.presence.confirm(ip: "192.0.2.11")
         DeviceClient.observePoll(path: "/snapshot", ip: "192.0.2.11")
         XCTAssertEqual(DeviceClient.host, "192.0.2.11")
         XCTAssertGreaterThan(DeviceClient.devicePollAt, .distantPast)

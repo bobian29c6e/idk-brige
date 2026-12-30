@@ -1,4 +1,5 @@
 import Foundation
+import CoreWLAN
 
 // Talks to the ESP32-S3 display's own HTTP API, so everything the device's web
 // page can do (switch display, set bridge host, upload/reset pet GIFs) is
@@ -63,6 +64,16 @@ struct DeviceInfo {
 
 final class DeviceClient {
     static var presence = DevicePresence()
+    private static var revision = 0
+    private static var explicitChoice: Bool {
+        get { preferences.bool(forKey: "device_pending_selection") }
+        set { preferences.set(newValue, forKey: "device_pending_selection") }
+    }
+    private static var selectedID: String? {
+        guard let target = baseURL, let id = preferences.string(forKey: identityKey(pairingKey(target))),
+              UpgradeSession.valid(id) else { return nil }
+        return id
+    }
 
     static func observePoll(path: String, ip: String) {
         let devicePaths: Set<String> = ["/status", "/snapshot"]
@@ -71,16 +82,27 @@ final class DeviceClient {
         // Confirm its API before listing it: browsers can also request /status.
         if presence.observe(ip: ip, at: Date()) {
             FileHandle.standardError.write(Data("[devices] checking polling source \(ip)\n".utf8))
+            let generation = revision
+            let store = preferences
             verifyDevice(ip: ip) { ok in
+                guard store === preferences else { return }
                 guard ok else {
                     FileHandle.standardError.write(Data("[devices] ESP identity not confirmed for \(ip); retry on later poll\n".utf8))
                     return
                 }
                 presence.confirm(ip: ip)
+                if generation == revision { recordVerifiedPoll(ip) }
                 FileHandle.standardError.write(Data("[devices] confirmed ESP \(ip)\n".utf8))
             }
         }
-        if isManuallySelected, baseURL?.host != ip { return }
+        if baseURL?.host == ip || presence.devices.contains(where: { $0.ip == ip }) {
+            recordVerifiedPoll(ip)
+        }
+    }
+
+    private static func recordVerifiedPoll(_ ip: String) {
+        // A different source can still receive snapshots. Only recovery may move a pinned ID.
+        if baseURL?.host != ip && (isManuallySelected || selectedID != nil) { return }
         devicePollAt = Date()
         lastSeenIP = ip
         if baseURL?.host != ip { host = ip }
@@ -96,7 +118,9 @@ final class DeviceClient {
         !(preferences.string(forKey: manualHostKey) ?? "").isEmpty
     }
 
-    static func selectManually(_ address: String) {
+    static func selectManually(_ address: String, userInitiated: Bool = false) {
+        revision &+= 1
+        explicitChoice = userInitiated
         let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
         preferences.set(value, forKey: manualHostKey)
         preferences.set(value, forKey: hostKey)
@@ -105,6 +129,8 @@ final class DeviceClient {
     }
 
     static func enableAutomaticSelection() {
+        revision &+= 1
+        explicitChoice = false
         preferences.removeObject(forKey: manualHostKey)
     }
 
@@ -116,6 +142,7 @@ final class DeviceClient {
         set {
             // Also protects against discovery callbacks started before a manual choice.
             guard !isManuallySelected || newValue == host else { return }
+            if newValue != host { revision &+= 1 }
             preferences.set(newValue, forKey: hostKey)
         }
     }
@@ -172,9 +199,23 @@ final class DeviceClient {
     /// POST /api/bridge  host=ip:port
     static func setBridgeHost(_ bridgeHost: String, completion: @escaping (Error?) -> Void) {
         guard let target = baseURL else { completion(noHostError); return }
-        postForm(path: "api/bridge", fields: ["host": bridgeHost], target: target) { error in
-            if error == nil { preferences.set(bridgeHost, forKey: pairingKey(target)) }
-            completion(error)
+        revision &+= 1
+        let generation = revision
+        fetchInfo(target: target) { result in
+            guard generation == revision, target == baseURL,
+                  case .success(let info) = result,
+                  selectedID == nil || !info.deviceID.isEmpty,
+                  !usableLANIPv4(target.host ?? "") || info.ip == target.host else {
+                completion(badResponseError); return
+            }
+            postForm(path: "api/bridge", fields: ["host": bridgeHost], target: target) { error in
+                if error == nil, generation == revision, target == baseURL {
+                    explicitChoice = false
+                    remember(bridgeHost, target: target, id: info.deviceID,
+                             prior: priorPairing(for: info, key: pairingKey(target), manual: false))
+                }
+                completion(error)
+            }
         }
     }
 
@@ -326,7 +367,7 @@ final class DeviceClient {
 
     /// Checks whether `ip` answers like our clock (GET /api/info with the
     /// expected JSON shape).
-    static func verifyDevice(ip: String, timeout: TimeInterval = 2,
+    static func verifyDevice(ip: String, id: String? = nil, timeout: TimeInterval = 2,
                              completion: @escaping (Bool) -> Void) {
         guard let url = URL(string: "http://\(ip)/api/info") else {
             completion(false)
@@ -335,8 +376,7 @@ final class DeviceClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         URLSession.shared.dataTask(with: req) { data, _, _ in
-            let ok = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                .map { $0["mode"] is String && $0["sprite_rev"] != nil } ?? false
+            let ok = data.map { matchesDiscovery($0, ip: ip, id: id) } ?? false
             DispatchQueue.main.async { completion(ok) }
         }.resume()
     }
@@ -344,7 +384,7 @@ final class DeviceClient {
     /// Finds the clock and pairs (sets `host`). Strategy:
     ///  1. the address that most recently polled our /status (no scanning);
     ///  2. the currently configured host, re-verified;
-    ///  3. sweep this Mac's /24 subnet for /api/info (covers a factory-fresh
+    ///  3. search this Mac's local subnet for /api/info (covers a factory-fresh
     ///     device that has WiFi but no bridge configured yet).
     static func autoPair(progress: @escaping (String) -> Void,
                          completion: @escaping (String?) -> Void) {
@@ -354,24 +394,44 @@ final class DeviceClient {
             verifyDevice(ip: ip) { ok in completion(ok && host == selected ? selected : nil) }
             return
         }
+        let generation = revision
+        let pinned = selectedID
+        func stillCurrent() -> Bool { !isManuallySelected && revision == generation && selectedID == pinned }
         var candidates: [String] = []
         if !lastSeenIP.isEmpty { candidates.append(lastSeenIP) }
-        let configured = host.split(separator: ":").first.map(String.init) ?? host
+        let configured = baseURL?.host ?? ""
         if !configured.isEmpty, !candidates.contains(configured) { candidates.append(configured) }
 
+        func adopt(_ ip: String) {
+            if let pinned, let old = baseURL, let target = URL(string: "http://\(ip)"),
+               pairingKey(old) != pairingKey(target) {
+                let prior = pairingKey(old)
+                if let address = preferences.string(forKey: prior) {
+                    remember(address, target: target, id: pinned, prior: prior)
+                } else {
+                    preferences.removeObject(forKey: identityKey(prior))
+                    preferences.removeObject(forKey: pairingKey(target))
+                    preferences.set(pinned, forKey: identityKey(pairingKey(target)))
+                }
+            }
+            host = ip
+            completion(ip)
+        }
         func tryNext() {
-            guard !isManuallySelected else { completion(nil); return }
+            guard stillCurrent() else { return }
             guard let ip = candidates.first else {
-                scanSubnet(progress: progress, completion: completion)
+                scanSubnet(local: discoveryAddress(), id: pinned, progress: progress) { ip in
+                    guard stillCurrent() else { return }
+                    if let ip { adopt(ip) } else { completion(nil) }
+                }
                 return
             }
             candidates.removeFirst()
             progress("验证 \(ip)…")
-            verifyDevice(ip: ip) { ok in
-                guard !isManuallySelected else { completion(nil); return }
+            verifyDevice(ip: ip, id: pinned) { ok in
+                guard stillCurrent() else { return }
                 if ok {
-                    host = ip
-                    completion(ip)
+                    adopt(ip)
                 } else {
                     tryNext()
                 }
@@ -380,20 +440,49 @@ final class DeviceClient {
         tryNext()
     }
 
-    /// Parallel sweep of the local /24 (254 hosts, ~0.8s timeout each,
-    /// 32-wide). Only used when the passive route came up empty.
-    private static func scanSubnet(progress: @escaping (String) -> Void,
-                                   completion: @escaping (String?) -> Void) {
-        guard let myIP = localIPv4(),
-              let prefixEnd = myIP.range(of: ".", options: .backwards)?.lowerBound else {
-            completion(nil)
-            return
+    // Use the interface mask. Rotate bounded pages on large LANs to avoid a burst.
+    private static var nextPage: [String: Int] = [:]
+    static func subnetPage(local: String, mask: UInt32, page: Int) -> (ips: [String], next: Int) {
+        let ip = UInt32(bigEndian: inet_addr(local))
+        let netmask = UInt32(bigEndian: mask)
+        let span = ~netmask
+        guard span > 1, span < UInt32.max, span & (span + 1) == 0 else { return ([], 0) }
+        let network = ip & netmask
+        let pages = (Int(span) + 512) / 512
+        let index = (Int(ip - network) / 512 + page % pages) % pages
+        let start = network + UInt32(index * 512)
+        let end = min(start | 511, network | span)
+        let ips = (start...end).compactMap { value -> String? in
+            guard value != network, value != network | span, value != ip else { return nil }
+            return "\(value >> 24).\(value >> 16 & 255).\(value >> 8 & 255).\(value & 255)"
         }
-        let prefix = String(myIP[..<prefixEnd])
-        progress("扫描 \(prefix).1-254…")
+        return (ips, (page + 1) % pages)
+    }
+
+    static func discoverNewDevice(completion: @escaping (String?) -> Void) {
+        let current = baseURL?.host
+        let generation = revision
+        scanSubnet(local: discoveryAddress(), excluding: current, progress: { _ in }) { ip in
+            guard generation == revision else { return }
+            completion(ip)
+        }
+    }
+
+    private static func scanSubnet(local: String?, id: String? = nil, excluding: String? = nil,
+                                   progress: (String) -> Void,
+                                   completion: @escaping (String?) -> Void) {
+        guard let myIP = local, let mask = subnetMask(for: myIP) else { completion(nil); return }
+        let key = "\(myIP)/\(mask)/\(id ?? "")"
+        let page = subnetPage(local: myIP, mask: mask, page: nextPage[key] ?? 0)
+        nextPage[key] = page.next
+        let candidates = page.ips.filter { $0 != excluding && (id == nil || isPrivateLAN($0)) }
+        guard let first = candidates.first, let last = candidates.last else { completion(nil); return }
+        progress("扫描 \(first) – \(last)…")
         let session: URLSession = {
             let cfg = URLSessionConfiguration.ephemeral
+            cfg.connectionProxyDictionary = [:]
             cfg.timeoutIntervalForRequest = 0.8
+            cfg.timeoutIntervalForResource = 2
             cfg.httpMaximumConnectionsPerHost = 1
             return URLSession(configuration: cfg)
         }()
@@ -402,18 +491,15 @@ final class DeviceClient {
         var found: String?
         let sem = DispatchSemaphore(value: 32)
         DispatchQueue.global(qos: .utility).async {
-            for n in 1...254 {
-                let ip = "\(prefix).\(n)"
-                if ip == myIP { continue }
+            for ip in candidates {
                 sem.wait()
                 lock.lock()
                 let alreadyFound = found != nil
                 lock.unlock()
-                if alreadyFound { sem.signal(); continue }
+                if alreadyFound { sem.signal(); break }
                 group.enter()
                 let task = session.dataTask(with: URL(string: "http://\(ip)/api/info")!) { data, _, _ in
-                    let ok = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                        .map { $0["mode"] is String && $0["sprite_rev"] != nil } ?? false
+                    let ok = data.map { matchesDiscovery($0, ip: ip, id: id) } ?? false
                     if ok {
                         lock.lock()
                         if found == nil { found = ip }
@@ -425,11 +511,72 @@ final class DeviceClient {
                 task.resume()
             }
             group.notify(queue: .main) {
-                guard !isManuallySelected else { completion(nil); return }
-                if let ip = found { host = ip }
+                session.finishTasksAndInvalidate()
                 completion(found)
             }
         }
+    }
+
+    static func matchesDiscovery(_ data: Data, ip: String, id: String?) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let info = try? DeviceInfo.parse(json: obj) else { return false }
+        guard let id else { return true }
+        return !id.isEmpty && info.deviceID == id && info.ip == ip && info.bridgeError != "wifi"
+    }
+
+    // When the ESP and Mac both move, the route to the old IP can point at
+    // a completely unrelated default gateway. Prefer the current Wi-Fi LAN.
+    static func discoveryAddress() -> String? {
+        let addresses = interfaceAddresses()
+        let wifi = CWWiFiClient.shared().interface()?.interfaceName
+        return addresses.first { $0.name == wifi && usableLANIPv4($0.ip) }?.ip
+            ?? preferredLANIPv4(addresses)
+    }
+
+    static func isPrivateLAN(_ ip: String) -> Bool {
+        guard usableLANIPv4(ip) else { return false }
+        let bytes = ip.split(separator: ".").compactMap { Int($0) }
+        return bytes[0] == 10 || (bytes[0] == 192 && bytes[1] == 168)
+            || (bytes[0] == 172 && (16...31).contains(bytes[1]))
+    }
+
+    private static var searching = false
+    private static var lastSearch = ""
+    private static var retrySearch = Date.distantPast
+
+    private static func findMovedBoard(_ original: URL, port: UInt16) {
+        guard !explicitChoice, !searching, original == baseURL, (original.port ?? 80) == 80,
+              let id = preferences.string(forKey: identityKey(pairingKey(original))),
+              UpgradeSession.valid(id), let local = discoveryAddress() else { return }
+        // Background discovery stays on a private, directly connected LAN.
+        guard isPrivateLAN(local) else { return }
+        let search = id + "@" + local
+        guard search != lastSearch || Date() >= retrySearch else { return }
+        let generation = revision
+        searching = true
+        lastSearch = search
+        retrySearch = Date().addingTimeInterval(60)
+        scanSubnet(local: local, id: id, progress: { _ in }) { ip in
+            searching = false
+            guard generation == revision, original == baseURL, let ip, ip != original.host,
+                  preferences.string(forKey: identityKey(pairingKey(original))) == id,
+                  routedIPv4(to: ip) == local, let target = URL(string: "http://\(ip)") else { return }
+            checkPairing(target: target, port: port, online: false, local: local,
+                         expectedID: id, original: original)
+        }
+    }
+
+    static func acceptMovedBoard(target: URL, id: String, prior: String) {
+        guard !explicitChoice, let selected = baseURL, (selected.port ?? 80) == 80, (target.port ?? 80) == 80,
+              pairingKey(selected) == prior, UpgradeSession.valid(id),
+              preferences.string(forKey: identityKey(prior)) == id,
+              let ip = target.host, ip != selected.host else { return }
+        if isManuallySelected { selectManually(ip) } else { host = ip }
+        if let entry = presence.devices.first(where: { $0.ip == ip && $0.isOnline(at: Date()) }) {
+            devicePollAt = entry.lastPoll
+            lastSeenIP = ip
+        }
+        FileHandle.standardError.write(Data("[recovery] matched ESP \(id) at \(ip)\n".utf8))
     }
 
     // MARK: - pairing watchdog
@@ -461,13 +608,13 @@ final class DeviceClient {
             }
             // Legacy preferences had no board IDs. Only migrate a manually selected,
             // disconnected board with exactly one matching unclaimed local pairing.
-            if manual, identity == nil, records[key] == nil, !info.bridge.isEmpty,
+            if manual, (identity ?? "").isEmpty, records[key] == nil, !info.bridge.isEmpty,
                info.bridgeError == "connect", info.bridgeFailures >= 3,
                info.lastUpdateS < 0 || info.lastUpdateS >= 10 {
                 let matches = records.keys.filter {
                     $0.hasPrefix("paired_bridge.") && records[$0] as? String == info.bridge
                 }
-                if matches.count == 1, records[identityKey(matches[0])] == nil {
+                if matches.count == 1, (records[identityKey(matches[0])] as? String ?? "").isEmpty {
                     return matches[0]
                 }
             }
@@ -475,9 +622,14 @@ final class DeviceClient {
         return (identity ?? "").isEmpty ? key : nil
     }
 
-    private static func remember(_ address: String, key: String, id: String, prior: String?) {
+    private static func remember(_ address: String, target: URL, id: String, prior: String?) {
+        let key = pairingKey(target)
+        if id.isEmpty, UpgradeSession.valid(preferences.string(forKey: identityKey(key)) ?? "") { return }
+        if explicitChoice, let selected = baseURL, prior == pairingKey(selected), prior != key { return }
+        if let prior, prior != key { acceptMovedBoard(target: target, id: id, prior: prior) }
         preferences.set(address, forKey: key)
-        preferences.set(id, forKey: identityKey(key))
+        if id.isEmpty { preferences.removeObject(forKey: identityKey(key)) }
+        else { preferences.set(id, forKey: identityKey(key)) }
         guard !id.isEmpty else { return }
         if let prior, prior != key {
             preferences.removeObject(forKey: prior)
@@ -485,7 +637,15 @@ final class DeviceClient {
         }
     }
 
-    static func healPairingIfNeeded(port: UInt16) {
+    static func reconnectSelected(port: UInt16) {
+        guard let ip = baseURL?.host else { return }
+        checks[ip]?.nextCheck = .distantPast
+        retrySearch = .distantPast
+        healPairingIfNeeded(port: port)
+    }
+
+    static func healPairingIfNeeded(port: UInt16, route: (String) -> String? = routedIPv4,
+                                    rediscover: (URL, UInt16) -> Void = findMovedBoard) {
         let now = Date()
         let entries = presence.devices
         var targets = Set(entries.map(\.ip))
@@ -496,13 +656,18 @@ final class DeviceClient {
         }
         if let selected = baseURL?.host { targets.insert(selected) }
         // Preserve the slow discovery fallback without scanning on every retry.
-        if !isManuallySelected, now >= nextDiscovery, now.timeIntervalSince(devicePollAt) > 180 {
+        if !isManuallySelected, selectedID == nil,
+           now >= nextDiscovery, now.timeIntervalSince(devicePollAt) > 180 {
             nextDiscovery = now.addingTimeInterval(300)
             autoPair(progress: { _ in }) { _ in }
         }
         for ip in targets {
-            guard usableLANIPv4(ip), let local = routedIPv4(to: ip),
+            guard usableLANIPv4(ip),
                   let target = baseURL?.host == ip ? baseURL : URL(string: "http://\(ip)") else { continue }
+            guard let local = route(ip) else {
+                if target == baseURL && !explicitChoice { rediscover(target, port) }
+                continue
+            }
             let key = pairingKey(target)
             let known = preferences.string(forKey: key)
             let online = entries.contains { $0.ip == ip && $0.isOnline(at: now) }
@@ -512,6 +677,7 @@ final class DeviceClient {
     }
 
     static func checkPairing(target: URL, port: UInt16, online: Bool, local: String,
+                             expectedID: String? = nil, original: URL? = nil,
                              route: @escaping (String) -> String? = routedIPv4,
                              completion: @escaping () -> Void = {}) {
         guard let ip = target.host else { completion(); return }
@@ -519,40 +685,72 @@ final class DeviceClient {
         let key = pairingKey(target)
         let known = preferences.string(forKey: key)
         // Learn IDs even for healthy pairings created before the upgrade.
-        let identified = preferences.string(forKey: identityKey(key)) != nil
+        let identity = preferences.string(forKey: identityKey(key))
+        let generation = revision
+        let wasSelected = target == baseURL
+        let rebind = wasSelected && explicitChoice
+        let identified = !rebind && UpgradeSession.valid(identity ?? "")
         guard checks[ip, default: BridgeRecovery()].begin(address: address, now: Date(),
             online: online && identified, known: known) else { completion(); return }
-        let wasSelected = target == baseURL
         fetchInfo(target: target) { result in
             func finish(_ reason: String, failed: Bool = false) {
                 checks[ip]?.finish(reason, failed: failed, now: Date())
                 completion()
             }
+            guard generation == revision, wasSelected == (target == baseURL),
+                  preferences.string(forKey: identityKey(key)) == identity,
+                  preferences.string(forKey: key) == known else { finish("等待配对状态更新"); return }
             guard case let .success(info) = result, info.ip == ip else {
-                finish("设备不可达或响应异常", failed: true); return
+                finish("设备不可达或响应异常", failed: true)
+                if wasSelected && !online { findMovedBoard(target, port: port) }
+                return
             }
-            guard (!wasSelected || baseURL == target), route(ip) == local,
-                  preferences.string(forKey: key) == known,
-                  info.bridgeError != "wifi" else { finish("等待网络稳定"); return }
+            if let expectedID, let original {
+                guard original == baseURL, info.deviceID == expectedID,
+                      preferences.string(forKey: identityKey(pairingKey(original))) == expectedID
+                else { finish("设备或选择已变化"); return }
+            }
+            guard route(ip) == local, info.bridgeError != "wifi" else { finish("等待网络稳定"); return }
+            if let pinned = identity, !pinned.isEmpty, pinned != info.deviceID {
+                guard rebind, !info.deviceID.isEmpty else {
+                    finish("原地址设备已变化", failed: true)
+                    if wasSelected { findMovedBoard(target, port: port) }
+                    return
+                }
+                // A new occupant must not inherit permission to rewrite the old board's bridge.
+                preferences.removeObject(forKey: key)
+                preferences.set(info.deviceID, forKey: identityKey(key))
+            }
+            if rebind {
+                explicitChoice = false
+                if !info.deviceID.isEmpty, (identity ?? "").isEmpty,
+                   priorPairing(for: info, key: key, manual: true) == key {
+                    preferences.set(info.deviceID, forKey: identityKey(key))
+                }
+            }
+            let currentIdentity = preferences.string(forKey: identityKey(key))
+            let currentAddress = preferences.string(forKey: key)
             let prior = priorPairing(for: info, key: key, manual: isManuallySelected && target == baseURL && !online)
             let previous = prior.flatMap { preferences.string(forKey: $0) }
             if info.bridge == address {
-                remember(address, key: key, id: info.deviceID, prior: prior)
+                remember(address, target: target, id: info.deviceID, prior: prior)
                 finish(info.diagnosis(expected: address), failed: info.lastUpdateS < 0 || info.lastUpdateS > 10)
                 return
             }
             if !info.bridge.isEmpty && info.bridge != previous, let prior, prior == key {
                 preferences.removeObject(forKey: key)
-                preferences.removeObject(forKey: identityKey(key))
+                if !wasSelected { preferences.removeObject(forKey: identityKey(key)) }
             }
             guard BridgeRecovery.shouldUpdate(current: info.bridge, desired: address,
                    known: previous, selected: target == baseURL && prior != nil) else {
                 finish(info.diagnosis(expected: address)); return
             }
             postForm(path: "api/bridge", fields: ["host": address], target: target) { error in
-                if error == nil, preferences.string(forKey: key) == known,
+                if error == nil, generation == revision, route(ip) == local,
+                   preferences.string(forKey: identityKey(key)) == currentIdentity,
+                   preferences.string(forKey: key) == currentAddress,
                    prior.map({ preferences.string(forKey: $0) == previous }) ?? true {
-                    remember(address, key: key, id: info.deviceID, prior: prior)
+                    remember(address, target: target, id: info.deviceID, prior: prior)
                     FileHandle.standardError.write(Data("[recovery] ESP \(ip) bridge \(info.bridge) -> \(address)\n".utf8))
                 }
                 finish(error == nil ? "地址已更新，等待回连" : "地址更新失败", failed: error != nil)
@@ -606,8 +804,26 @@ final class DeviceClient {
         if let deviceIP = baseURL?.host, usableLANIPv4(deviceIP) {
             return routedIPv4(to: deviceIP)
         }
+        return preferredLANIPv4(interfaceAddresses())
+    }
+
+    private static func subnetMask(for ip: String) -> UInt32? {
         var addrs: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&addrs) == 0, let first = addrs else { return nil }
+        defer { freeifaddrs(addrs) }
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            guard let address = ptr.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
+                  let mask = ptr.pointee.ifa_netmask,
+                  address.withMemoryRebound(to: sockaddr_in.self, capacity: 1, { $0.pointee.sin_addr.s_addr }) == inet_addr(ip)
+            else { continue }
+            return mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+        }
+        return nil
+    }
+
+    private static func interfaceAddresses() -> [(name: String, ip: String)] {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return [] }
         defer { freeifaddrs(addrs) }
         var addresses: [(name: String, ip: String)] = []
         for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
@@ -622,6 +838,6 @@ final class DeviceClient {
             let ip = String(cString: host)
             addresses.append((name, ip))
         }
-        return preferredLANIPv4(addresses)
+        return addresses
     }
 }
