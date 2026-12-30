@@ -194,7 +194,8 @@ sealed class MiniHttpServer : IDisposable
             if (ip.Length > 0 && clean is "/snapshot" or "/status") OnRequest?.Invoke(clean, ip);
             body = provider();
             statusLine = "200 OK";
-            contentType = LocalOnly ? "text/html; charset=utf-8" : "application/json";
+            contentType = !LocalOnly ? "application/json" :
+                clean.EndsWith("/firmware", StringComparison.Ordinal) ? "application/octet-stream" : "text/html; charset=utf-8";
         }
         else
         {

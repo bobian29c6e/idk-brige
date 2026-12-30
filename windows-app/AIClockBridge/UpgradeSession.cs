@@ -19,7 +19,7 @@ sealed class UpgradeSession : IDisposable
     public bool Recent => Environment.TickCount64 - Interlocked.Read(ref _last) < 35000;
     public static bool Valid(string id) => id?.Length == 12 && id.All(char.IsAsciiHexDigit);
 
-    public UpgradeSession(string ip, string id, bool manage)
+    public UpgradeSession(string ip, string id, bool manage, FirmwarePackage package = null)
     {
         if (!Valid(id) || !IPAddress.TryParse(ip, out var addr) ||
             addr.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
@@ -34,10 +34,12 @@ sealed class UpgradeSession : IDisposable
         var posts = new Dictionary<string, Func<byte[], byte[]>>();
         foreach (string name in new[] { "key", "status", "pair", "challenge", "upload", "cancel", "revoke" })
             posts[prefix + name] = body => Handle(name, body);
-        _server = new MiniHttpServer(0, new() { [prefix] = () => html }, posts) { LocalOnly = true };
+        var routes = new Dictionary<string, Func<byte[]>> { [prefix] = () => html };
+        if (package != null) routes[prefix + "firmware"] = () => package.Bytes;
+        _server = new MiniHttpServer(0, routes, posts) { LocalOnly = true };
         _server.Start();
         _expiry = new System.Threading.Timer(_ => { if (!Recent) Dispose(); }, null, 900000, 60000);
-        string fragment = id + "," + ip + (manage ? ",manage" : "");
+        string fragment = id + "," + ip + (manage ? ",manage" : package != null ? ",auto" : "");
         try { Process.Start(new ProcessStartInfo($"http://127.0.0.1:{_server.Port}{prefix}#{fragment}") { UseShellExecute = true }); }
         catch { Dispose(); throw; }
     }

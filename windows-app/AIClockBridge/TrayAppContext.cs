@@ -19,6 +19,8 @@ sealed class TrayAppContext : ApplicationContext
     readonly ToolStripMenuItem _devices = new("已连接设备（0）");
     readonly System.Windows.Forms.Timer _deviceTimer = new() { Interval = 1000 };
     UpgradeSession _upgrade;
+    readonly FirmwareFeed _feed = new();
+    readonly System.Threading.Timer _checks;
     int _selectionVersion;
     readonly ToolStripMenuItem _codexUsageItem = new("Codex …") { Enabled = false };
     readonly ToolStripMenuItem _deviceInfoItem = new("设备：未设置") { Enabled = false };
@@ -30,6 +32,7 @@ sealed class TrayAppContext : ApplicationContext
         _port = port;
         _mirror = new MirrorForm(service);
 
+        _checks = new System.Threading.Timer(state => { _ = _feed.Check(); }, null, TimeSpan.Zero, TimeSpan.FromHours(6));
         BuildMenu();
         _trayIcon = new NotifyIcon
         {
@@ -45,6 +48,7 @@ sealed class TrayAppContext : ApplicationContext
         Application.ApplicationExit += (_, _) =>
         {
             _upgrade?.Dispose();
+            _checks.Dispose();
             _deviceTimer.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
@@ -132,21 +136,42 @@ sealed class TrayAppContext : ApplicationContext
                 item.DropDownItems.Add(version);
                 item.DropDownItems.Add(MakeItem("查看设备日志", (_, _) => OpenLogs(ip, "logs")));
                 item.DropDownItems.Add(MakeItem("下载设备日志", (_, _) => OpenLogs(ip, UpgradeSession.Valid(id) ? "api/logs/recent?download=1" : "logs#files")));
-                var update = MakeItem("固件升级…", (_, _) => OpenUpgrade(ip, id, false));
+                string current = "";
+                var update = MakeItem("检查固件更新…", async (_, _) =>
+                {
+                    var target = id;
+                    var versionAtOpen = current;
+                    if (!FirmwarePackage.ValidVersion(versionAtOpen))
+                    {
+                        MessageBox.Show("无法识别设备版本，请重新连接", "固件更新");
+                        return;
+                    }
+                    if (_feed.Latest?.Newer(versionAtOpen) != true) await _feed.Check();
+                    var package = _feed.Latest;
+                    if (package?.Newer(versionAtOpen) == true) OpenUpgrade(ip, target, false, package);
+                    else MessageBox.Show(_feed.Status == "已完成检查" ? "已是最新版本" : _feed.Status, "固件更新");
+                });
+                var manual = MakeItem("从文件更新…", (_, _) => OpenUpgrade(ip, id, false));
                 var manage = MakeItem("管理升级授权…", (_, _) => OpenUpgrade(ip, id, true));
                 item.DropDownItems.Add(update);
-                item.DropDownItems.Add(manage);
+                var advanced = new ToolStripMenuItem("高级选项");
+                advanced.DropDownItems.Add(manual);
+                advanced.DropDownItems.Add(manage);
+                item.DropDownItems.Add(advanced);
                 item.DropDownOpening += async (_, _) =>
                 {
-                    update.Enabled = manage.Enabled = false;
+                    update.Enabled = manual.Enabled = manage.Enabled = false;
                     try
                     {
                         var info = await DeviceClient.FetchInfo(new Uri($"http://{ip}/"));
                         if (item.IsDisposed) return;
                         id = info.OtaId;
                         version.Text = "固件版本  " + info.Firmware;
-                        update.Enabled = manage.Enabled = UpgradeSession.Valid(id);
-                        update.Text = update.Enabled ? "固件升级…" : "需要首次有线升级";
+                        update.Enabled = manual.Enabled = manage.Enabled = UpgradeSession.Valid(id);
+                        current = info.Firmware;
+                        var latest = _feed.Latest;
+                        update.Text = !update.Enabled ? "需要首次有线升级" :
+                            latest?.Newer(current) == true ? $"有可用更新  {latest.Version}…" : "检查固件更新…";
                     }
                     catch { if (!item.IsDisposed) version.Text = "暂时无法读取版本"; }
                 };
@@ -170,13 +195,13 @@ sealed class TrayAppContext : ApplicationContext
             Process.Start(new ProcessStartInfo($"http://{ip}/{fragment}") { UseShellExecute = true });
     }
 
-    void OpenUpgrade(string ip, string id, bool manage)
+    void OpenUpgrade(string ip, string id, bool manage, FirmwarePackage package = null)
     {
         try
         {
             if (_upgrade?.Recent == true) throw new InvalidOperationException("已有升级任务，请等待完成或取消");
             _upgrade?.Dispose();
-            _upgrade = new UpgradeSession(ip, id, manage);
+            _upgrade = new UpgradeSession(ip, id, manage, package);
         }
         catch (Exception e) { MessageBox.Show(e.Message, "固件升级"); }
     }

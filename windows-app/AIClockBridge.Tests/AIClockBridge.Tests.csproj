@@ -9,6 +9,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../AIClockBridge/FirmwareFeed.cs" Link="Production/FirmwareFeed.cs" />
+    <EmbeddedResource Include="../../mac-app/Sources/AIClockBridge/Resources/OTA.html" LogicalName="OTA.html" />
     <Compile Include="../AIClockBridge/FirewallSetup.cs" Link="Production/FirewallSetup.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
