@@ -18,11 +18,10 @@ struct MirrorAgentState {
     var needsInput = false
 }
 
-private struct SpriteCacheEntry {
-    let revision: Int
-    let custom: Bool
-    let state: PetVisualState?
-    let frames: [CGImage]
+private enum SpriteSource: Equatable {
+    case desktop
+    case local(Int, PetVisualState)
+    case device(Int)
 }
 
 final class MirrorView: NSView {
@@ -30,8 +29,7 @@ final class MirrorView: NSView {
     private static let height: CGFloat = 272
 
     var mode = "codex"
-    var deviceOnline = false
-    var stale = true
+    var deviceOnline: Bool?
     var codex = MirrorAgentState()
     var codexFrames: [CGImage] = []
     var codexFrameIndex = 0
@@ -50,7 +48,7 @@ final class MirrorView: NSView {
 
         drawAgent(ctx)
 
-        if !deviceOnline {
+        if deviceOnline == false {
             drawText("设备离线", rect: NSRect(x: 0, y: 6, width: 480, height: 24),
                      size: 14, color: .systemRed, alignment: .center, weight: .bold)
         }
@@ -169,25 +167,37 @@ private extension NSColor {
 }
 
 final class MirrorPopoverController: NSObject, NSPopoverDelegate {
-    private let service: StatusService
+    typealias InfoRequest = (URL, @escaping (Result<DeviceInfo, Error>) -> Void) -> Void
+    private let port: UInt16
+    private let snapshot: () -> Snapshot
+    private let fetchInfo: InfoRequest
     private let popover = NSPopover()
-    private let mirror = MirrorView()
-    private let statusLabel = NSTextField(labelWithString: "连接设备中…")
-    private let brightnessSlider = NSSlider(value: 100, minValue: 0, maxValue: 100,
+    let mirror = MirrorView()
+    let statusLabel = NSTextField(labelWithString: "连接设备中…")
+    let brightnessSlider = NSSlider(value: 100, minValue: 0, maxValue: 100,
                                             target: nil, action: nil)
-    private let brightnessValueLabel = NSTextField(labelWithString: "100%")
+    let brightnessValueLabel = NSTextField(labelWithString: "100%")
     private var pendingBrightness: Int?
     private var lastBrightnessSentAt = Date.distantPast
     private var pollTimer: Timer?
     private var animTimer: Timer?
-    private var spriteCache: [String: SpriteCacheEntry] = [:]
-    private var fetchingSlots = Set<String>()
-    private var lastInfo: DeviceInfo?
+    private var spriteSource: SpriteSource?
+    private var spriteRequest: UUID?
+    private var infoRequest: UUID?
+    private var target: URL?
 
-    init(service: StatusService) {
-        self.service = service
+    convenience init(service: StatusService, port: UInt16) {
+        self.init(port: port, snapshot: service.snapshot)
+    }
+
+    init(port: UInt16 = 8765, snapshot: @escaping () -> Snapshot,
+         fetchInfo: @escaping InfoRequest = { DeviceClient.fetchInfo(target: $0, completion: $1) }) {
+        self.port = port
+        self.snapshot = snapshot
+        self.fetchInfo = fetchInfo
         super.init()
         popover.behavior = .transient
+        popover.animates = false
         popover.delegate = self
         popover.contentViewController = makeContent()
     }
@@ -237,9 +247,10 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
+            resetDevice(DeviceClient.baseURL)
+            tick()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             startTimers()
-            tick()
         }
     }
 
@@ -247,6 +258,8 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         [pollTimer, animTimer].forEach { $0?.invalidate() }
         pollTimer = nil
         animTimer = nil
+        infoRequest = nil
+        spriteRequest = nil
     }
 
     private func startTimers() {
@@ -256,6 +269,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func brightnessChanged() {
+        guard target == DeviceClient.baseURL, mirror.deviceOnline == true else { return }
         let level = Int(brightnessSlider.doubleValue.rounded())
         brightnessValueLabel.stringValue = "\(level)%"
         pendingBrightness = level
@@ -271,27 +285,47 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         DeviceClient.setBrightness(level) { _ in }
     }
 
-    private func tick() {
-        let requestedHost = DeviceClient.host
-        DeviceClient.fetchInfo { [weak self] result in
-            guard let self, self.popover.isShown, DeviceClient.host == requestedHost else { return }
+    private func resetDevice(_ url: URL?) {
+        target = url
+        infoRequest = nil
+        spriteRequest = nil
+        pendingBrightness = nil
+        lastBrightnessSentAt = .distantPast
+        mirror.deviceOnline = nil
+        brightnessSlider.isEnabled = false
+        brightnessSlider.doubleValue = 0
+        brightnessValueLabel.stringValue = "—"
+        statusLabel.stringValue = url.map { "正在连接 " + ($0.host ?? "") } ?? "尚未添加设备"
+        if case .device = spriteSource { setFrames([], source: nil) }
+    }
+
+    func tick() {
+        if target != DeviceClient.baseURL { resetDevice(DeviceClient.baseURL) }
+        // A slow or missing ESP must never gate the local preview.
+        let local = snapshot()
+        applyScene(local)
+        updateLocalSprite(local)
+        guard let target, infoRequest == nil else { return }
+        let request = UUID()
+        infoRequest = request
+        fetchInfo(target) { [weak self] result in
+            guard let self, self.infoRequest == request else { return }
+            self.infoRequest = nil
+            guard DeviceClient.baseURL == target else { return }
             switch result {
             case .failure:
+                self.resetDevice(target)
                 self.mirror.deviceOnline = false
-                self.mirror.stale = true
-                self.mirror.needsDisplay = true
-                self.statusLabel.stringValue = DeviceClient.host.isEmpty
-                    ? "未设置设备地址（右键菜单 → 设置设备地址）" : "无法连接 \(DeviceClient.host)"
+                self.statusLabel.stringValue = "无法连接 " + DeviceClient.host
             case let .success(info):
-                self.lastInfo = info
                 self.mirror.deviceOnline = true
-                self.mirror.stale = info.lastUpdateS < 0 || info.lastUpdateS > 10
-                self.applyScene(info)
-                self.ensureSprites(info)
+                self.brightnessSlider.isEnabled = true
                 self.syncBrightness(info)
-                let diagnosis = info.diagnosis(expected: DeviceClient.localIPv4().map { "\($0):\(port)" })
+                self.updateDeviceSprite(info)
+                let diagnosis = info.diagnosis(expected: DeviceClient.localIPv4().map { "\($0):\(self.port)" })
                 self.statusLabel.stringValue = "\(info.ip) · \(diagnosis)"
             }
+            self.mirror.needsDisplay = true
         }
     }
 
@@ -301,8 +335,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         brightnessValueLabel.stringValue = "\(info.brightness)%"
     }
 
-    private func applyScene(_ info: DeviceInfo) {
-        let snapshot = service.snapshot()
+    private func applyScene(_ snapshot: Snapshot) {
         mirror.codex = MirrorAgentState(status: snapshot.codex.status,
                                         primaryPct: snapshot.codex.primaryPct,
                                         primaryResetMin: snapshot.codex.primaryResetMin,
@@ -313,86 +346,62 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         mirror.needsDisplay = true
     }
 
-    private func ensureSprites(_ info: DeviceInfo) {
-        guard info.effective == "codex" else { return }
-        let slots = ["codex"]
-        let snapshot = service.snapshot()
-        for slot in slots {
-            let agentStatus = snapshot.codex.status
-            let needsInput = snapshot.codex.needsInput
-            let visualState = PetVisualState.resolve(status: agentStatus, needsInput: needsInput)
-            if slot == "codex",
-               let frames = CodexDesktopPetSyncCoordinator.shared.frames(snapshot: snapshot) {
-                let revision = info.spriteRev
-                if let cached = spriteCache[slot], cached.revision == revision,
-                   cached.custom, cached.state == visualState {
-                    applySprite(cached.frames, slot: slot)
-                } else {
-                    storeSprite(frames, slot: slot, revision: revision,
-                                custom: true, state: visualState)
+    private func updateLocalSprite(_ snapshot: Snapshot) {
+        if let frames = CodexDesktopPetSyncCoordinator.shared.frames(snapshot: snapshot) {
+            spriteRequest = nil
+            // The coordinator caches by the selected avatar and its animation state.
+            setFrames(frames, source: .desktop)
+            return
+        }
+        let state = PetVisualState.resolve(status: snapshot.codex.status, needsInput: snapshot.codex.needsInput)
+        if let meta = PetAnimationStore.shared.metadata(slot: "codex") {
+            let source = SpriteSource.local(meta.revision, state)
+            if spriteSource == source { return }
+            if let animation = PetAnimationStore.shared.animation(slot: "codex", state: state) {
+                let frames = decodeAnimatedGif(animation.gif)
+                if !frames.isEmpty {
+                    spriteRequest = nil
+                    setFrames(frames, source: source)
+                    return
                 }
-                continue
             }
-            if let metadata = PetAnimationStore.shared.metadata(slot: slot),
-               let animation = PetAnimationStore.shared.animation(slot: slot, state: visualState) {
-                if let cached = spriteCache[slot], cached.revision == metadata.revision,
-                   cached.custom, cached.state == visualState {
-                    applySprite(cached.frames, slot: slot)
-                } else {
-                    storeSprite(decodeAnimatedGif(animation.gif), slot: slot,
-                                revision: metadata.revision, custom: true, state: visualState)
-                }
-                continue
-            }
-            let custom = info.codexCustomSprite
-            if let cached = spriteCache[slot], cached.revision == info.spriteRev,
-               cached.custom == custom, cached.state == nil {
-                applySprite(cached.frames, slot: slot)
-                continue
-            }
-            if custom { fetchCustomSprite(slot: slot, revision: info.spriteRev) }
-            else { clearSprite(slot: slot) }
+        }
+        if case .device = spriteSource { return }
+        setFrames([], source: nil)
+    }
+
+    private func updateDeviceSprite(_ info: DeviceInfo) {
+        // Older devices may be the only source of a custom GIF.
+        if case .local = spriteSource { return }
+        if spriteSource == .desktop { return }
+        guard info.codexCustomSprite, info.effective == "codex" else {
+            spriteRequest = nil
+            setFrames([], source: nil)
+            return
+        }
+        let source = SpriteSource.device(info.spriteRev)
+        guard spriteSource != source, spriteRequest == nil else { return }
+        let request = UUID()
+        spriteRequest = request
+        DeviceClient.fetchSpriteGif(slot: "codex") { [weak self] result in
+            guard let self, self.spriteRequest == request else { return }
+            self.spriteRequest = nil
+            guard self.target == DeviceClient.baseURL, case let .success(data) = result else { return }
+            let frames = decodeAnimatedGif(data)
+            if !frames.isEmpty { self.setFrames(frames, source: source) }
         }
     }
 
-    private func clearSprite(slot: String) {
-        spriteCache.removeValue(forKey: slot)
-        guard slot == "codex", !mirror.codexFrames.isEmpty else { return }
-        mirror.codexFrames = []
-        mirror.codexFrameIndex = 0
-        mirror.needsDisplay = true
-    }
-
-    private func fetchCustomSprite(slot: String, revision: Int) {
-        guard !fetchingSlots.contains(slot) else { return }
-        fetchingSlots.insert(slot)
-        DeviceClient.fetchSpriteGif(slot: slot) { [weak self] result in
-            guard let self else { return }
-            self.fetchingSlots.remove(slot)
-            guard case let .success(data) = result else { return }
-            self.storeSprite(decodeAnimatedGif(data), slot: slot, revision: revision,
-                             custom: true, state: nil)
-        }
-    }
-
-    private func storeSprite(_ frames: [CGImage], slot: String, revision: Int,
-                             custom: Bool, state: PetVisualState?) {
-        guard !frames.isEmpty else { return }
-        spriteCache[slot] = SpriteCacheEntry(revision: revision, custom: custom,
-                                             state: state, frames: frames)
-        applySprite(frames, slot: slot)
-    }
-
-    private func applySprite(_ frames: [CGImage], slot: String) {
+    private func setFrames(_ frames: [CGImage], source: SpriteSource?) {
+        spriteSource = source
         mirror.codexFrames = frames
+        if mirror.codexFrameIndex >= frames.count { mirror.codexFrameIndex = 0 }
         mirror.needsDisplay = true
     }
 
     private func animate() {
-        guard lastInfo != nil else { return }
-        if !mirror.codexFrames.isEmpty {
-            mirror.codexFrameIndex = (mirror.codexFrameIndex + 1) % mirror.codexFrames.count
-        } else { mirror.codexFrameIndex = 0 }
+        guard mirror.codexFrames.count > 1 else { return }
+        mirror.codexFrameIndex = (mirror.codexFrameIndex + 1) % mirror.codexFrames.count
         mirror.needsDisplay = true
     }
 

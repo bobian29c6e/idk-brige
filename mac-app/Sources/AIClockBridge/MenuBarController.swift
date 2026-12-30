@@ -33,7 +33,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     init(service: StatusService, usage: UsageFetcher, port: UInt16) {
         self.usage = usage
         self.port = port
-        self.mirrorPopover = MirrorPopoverController(service: service)
+        self.mirrorPopover = MirrorPopoverController(service: service, port: port)
         super.init()
         buildMenu()
         if let button = statusItem.button {

@@ -20,7 +20,7 @@ struct MinimalAsarArchive {
     private let entries: [String: Entry]
 
     init(url: URL) throws {
-        try self.init(data: Data(contentsOf: url))
+        try self.init(data: Data(contentsOf: url, options: .mappedIfSafe))
     }
 
     init(data: Data) throws {
@@ -38,6 +38,8 @@ struct MinimalAsarArchive {
         self.dataOffset = 8 + headerSize
         self.entries = found
     }
+
+    func fileSize(_ path: String) -> Int { entries[path]?.size ?? 0 }
 
     func filePaths() -> [String] {
         entries.keys.sorted()
@@ -119,6 +121,7 @@ final class CodexDesktopPetSource {
     private let stateURL: URL
     private let configURL: URL
     private let fileManager: FileManager
+    private let archiveLock = NSLock()
     private var archiveCache: MinimalAsarArchive?
 
     init(chatGPTAppURL: URL = URL(fileURLWithPath: "/Applications/ChatGPT.app"),
@@ -256,8 +259,12 @@ final class CodexDesktopPetSource {
     }
 
     private func archive() throws -> MinimalAsarArchive {
+        archiveLock.lock()
+        defer { archiveLock.unlock() }
         if let archiveCache { return archiveCache }
-        let url = chatGPTAppURL.appendingPathComponent("Contents/Resources/app.asar")
+        let resources = chatGPTAppURL.appendingPathComponent("Contents/Resources")
+        let webview = resources.appendingPathComponent("webview.asar")
+        let url = fileManager.fileExists(atPath: webview.path) ? webview : resources.appendingPathComponent("app.asar")
         guard fileManager.fileExists(atPath: url.path) else { throw SourceError.appAsarMissing }
         let archive = try MinimalAsarArchive(url: url)
         archiveCache = archive
@@ -268,9 +275,10 @@ final class CodexDesktopPetSource {
         let paths = archive.filePaths()
         func directSpritePath(for id: String) -> String? {
             let prefix = "webview/assets/\(id)-spritesheet-"
-            return paths.first {
+            // Newer builds include both a thumbnail sheet and the full animation.
+            return paths.filter {
                 $0.lowercased().hasPrefix(prefix) && $0.lowercased().hasSuffix(".webp")
-            }
+            }.max { archive.fileSize($0) < archive.fileSize($1) }
         }
         if let selected = directSpritePath(for: avatarID) { return selected }
 

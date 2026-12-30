@@ -100,6 +100,20 @@ final class CodexDesktopPetSourceTests: XCTestCase {
         XCTAssertEqual(try source.spriteData(avatarID: "null-signal"), Data([4, 5, 6]))
     }
 
+    func testSplitWebviewArchiveUsesFullSheetInsteadOfPreview() throws {
+        let root = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = root.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        try makeAsar(files: ["main.js": Data([1])]).write(to: resources.appendingPathComponent("app.asar"))
+        try makeAsar(files: [
+            "webview/assets/null-signal-spritesheet-v7.a.webp": Data([1]),
+            "webview/assets/null-signal-spritesheet-v7.b.webp": Data([2, 3]),
+        ]).write(to: resources.appendingPathComponent("webview.asar"))
+        let source = CodexDesktopPetSource(chatGPTAppURL: root)
+        XCTAssertEqual(try source.spriteData(avatarID: "null-signal"), Data([2, 3]))
+    }
+
     func testBuildAnimationCropsScalesAndEncodesDeviceFrames() throws {
         let sheet = try makeTestSheet()
         let root = tempDirectory()
